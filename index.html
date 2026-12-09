@@ -3,10 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Future Creature</title>
-  <meta property="og:title" content="Future Creature">
-  <meta property="og:description" content=" ">
-  <meta name="description" content=" ">
+  <title>極簡 7 方塊灰色蜥蜴生物 (平滑轉向對齊後移動版)</title>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.4/p5.min.js"></script>
   <style>
     * {
@@ -196,6 +193,17 @@
       font-weight: 700;
       letter-spacing: 0.02em;
     }
+    button.btn-mode {
+      background: #1e3a5f;
+      border-color: #38bdf8;
+      color: #e0f2fe;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+    }
+    button.btn-mode:hover {
+      background: #0c4a6e;
+      border-color: #7dd3fc;
+    }
     .manual-hint {
       display: none;
       color: #4ade80;
@@ -222,7 +230,7 @@
 
   <div class="hud info-card">
     <div class="title">
-      後未來生物
+      Ｓ１８５９
     </div>
     <div class="sub-desc">
       幾何結構：頭(1) + 身體(1) + 尾巴(1) + 貼地掃動四肢(4) ＝ 嚴格 7 個灰長方體
@@ -252,7 +260,7 @@
       <button id="btn-attack" class="btn-attack" onclick="attackNow()">攻擊</button>
     </div>
     <div class="btn-group">
-      <button id="btn-happy" class="btn-emotion" onclick="toggleEmotion('HAPPY')">開心</button>
+      <button id="btn-happy" class="btn-emotion" onclick="toggleEmotion('HAPPY')" title="開心情緒：身體左右搖擺（無音效）">開心</button>
       <button id="btn-threat" class="btn-emotion" onclick="toggleEmotion('THREATENED')">受到威脅</button>
     </div>
     <div class="btn-group">
@@ -260,6 +268,9 @@
     </div>
     <div class="btn-group">
       <button onclick="climbWallNow()">前往爬右側牆</button>
+    </div>
+    <div class="btn-group">
+      <button class="btn-mode" onclick="location.href='真實模式.html'">真實模式（廢棄荒地）</button>
     </div>
     <div class="btn-group">
       <button onclick="climbWithChoice('GLIDE')">爬牆 ➔ 頂端滑翔</button>
@@ -306,6 +317,8 @@
     // 開心：身體平滑地左右搖擺（sin 曲線，兩端速度自然歸零、全程連續，不會有停頓感）
     const HAPPY_SWAY = 30 * Math.PI / 180;   // 左右各 30 度
     const HAPPY_CYCLE_FRAMES = 48;           // 左右一整圈的時間（48 幀 ≈ 0.8 秒）
+    const WA_CALL_FRAMES = 120;              // 開心叫聲間隔（120 幀 = 2 秒，＝一聲長音的長度 → 起音收尾交疊、黏合無縫）
+                                             // ★目前已不使用：開心叫聲已依使用者要求移除（保留常數以便日後還原）
 
     // 受到威脅：快速左右擺尾 + 頭上紅點一閃一閃
     const THREAT_WAG_ANGLE = 0.62;           // 尾巴左右擺幅（約 35 度）
@@ -449,6 +462,13 @@
 
       // 視窗失焦時清空按鍵狀態，避免手動模式卡在「按住」的狀態
       window.addEventListener('blur', () => { manualKeys = {}; });
+
+      // 首次任何互動（點擊／按鍵）就建立並喚醒音訊 context：
+      // 之後走路／受到威脅的咖沙聲才會出聲（自動播放政策要求先有使用者操作）。
+      // 標籤頁切回前景被瀏覽器自動暫停時，下一次點擊也會重新喚醒。
+      const warmAudio = () => { ensureWaContext(); };
+      window.addEventListener('pointerdown', warmAudio);
+      window.addEventListener('keydown', warmAudio);
 
       // 水池煙霧：第一次冒出也間隔 3~5 秒
       poolSmokeTimer = int(random(SMOKE_INTERVAL_MIN, SMOKE_INTERVAL_MAX));
@@ -661,6 +681,10 @@
 
       // 由手動模式觸發的自行動作（泡澡、爬牆、滑翔）完成後，自動切回手動控制
       updatePendingManualReturn();
+
+      // 呼吸音：獨立呼吸時鐘，固定節奏排出規律的「一吸一吐」
+      //（吸氣＝細縫摩擦＋薄膜拍打；呼氣＝氣流吐出，薄膜貼平不震動）
+      updateBreathSound();
 
       // 繪製生物
       creature.render();
@@ -1017,6 +1041,7 @@
         this.isMoving = false;
         this.isTurning = false; // 是否正在原地踏步轉身中
         this.breathePhase = 0;
+        this.chestBreath = 0; // 胸口起伏包絡（-1 縮 / +1 鼓），由 advanceBreathe() 每幀更新
 
         // 垂直爬牆相關屬性
         this.climbPitch = 0; // 0 = 地面水平 (XY), HALF_PI = 垂直貼附右側牆面 (YZ)
@@ -1252,12 +1277,16 @@
       startAttack(dir) {
         if (!this.canAttack()) return false;
         if (this.emotionName) this.stopEmotion();   // 攻擊會打斷情緒動作
+        // 攻擊由按鈕／X 鍵觸發（＝使用者操作中）：先建立並喚醒音訊 context，
+        // 否則甩尾咖沙聲會因為音訊從未啟用而完全沒聲（之前只累計了計數）
+        ensureWaContext();
 
         this.attackDir = (dir >= 0) ? 1 : -1;
         this.attackBaseHeading = this.heading;
         this.attackTimer = 0;
         this.attackTailSwing = 0;
         this.attackTailLift = 0;
+        this._attackSwung = false;   // 甩尾咖沙聲：本次攻擊只甩出一聲
         this.attackResumeState = this.state;   // 記住攻擊前的狀態，結束後回去
 
         this.state = 'ATTACK';
@@ -1301,6 +1330,12 @@
 
         // ② 甩尾：延遲起手 → 快速甩到前方 → 命中定格 → 慢慢收回
         const s = t - ATTACK_SWING_DELAY;
+        // 甩尾起手的瞬間：每甩動一次就發出一聲樹葉「咖沙」
+        // （force：攻擊是按鈕／按鍵的直接結果，搶先排入以免音訊喚醒慢一拍而漏聲）
+        if (s > 0 && !this._attackSwung) {
+          this._attackSwung = true;
+          playLeafRustle(1.3, null, true);
+        }
         let amount = 0;
         if (s > 0) {
           if (s <= ATTACK_SWING_OUT) {
@@ -1362,6 +1397,7 @@
         this.emotionTailWag = 0;
         this.emotionTailLift = 0;
         this.redDotPulse = 0;
+        this._lastWagCyc = -1;      // 受到威脅的咖沙聲：從頭重新計週期
 
         // 情緒動作期間站定不動
         this.speed = 0;
@@ -1373,6 +1409,9 @@
         this.currentModeName = (name === 'HAPPY')
           ? '情緒：開心（左右平滑搖擺 30 度）'
           : '情緒：受到威脅（快速擺尾＋紅點閃爍）';
+        // 開心時先建立／恢復音訊狀態：
+        // startEmotion 只會由按鈕或按鍵觸發（使用者操作中），能通過自動播放政策
+        if (name === 'HAPPY') ensureWaContext();
         return true;
       }
 
@@ -1387,6 +1426,27 @@
         this.isMoving = false;
         this.isTurning = false;
         this.currentModeName = '情緒結束';
+      }
+
+      // 走路時尾巴（軀幹橫向律動）每甩到一側一次，就發出一聲樹葉「咖沙」。
+      // 以 walkCycle 的累積相位觀察：每跨過 π（半個擺動週期）觸發一聲。
+      // 與渲染端的 spineWave 同條件（滑動中／移動中才甩尾），聲音跟視覺同步。
+      syncWalkRustle() {
+        if (this.state === 'ATTACK') {
+          this._lastRustlePhase = this.walkCycle;   // 攻擊甩尾不算走路，但相位要對齊
+          return;
+        }
+        const waveActive = !this.isGliding && this.isMoving &&
+                           (this.speed > 0.05 || this.isTurning);
+        if (!waveActive) {
+          this._lastRustlePhase = this.walkCycle;   // 停下時對齊相位，不累積欠帳
+          return;
+        }
+        if (this._lastRustlePhase === undefined) this._lastRustlePhase = this.walkCycle;
+        if (this.walkCycle - this._lastRustlePhase >= Math.PI) {
+          this._lastRustlePhase += Math.PI;
+          playLeafRustle(1);
+        }
       }
 
       updateEmotion() {
@@ -1409,6 +1469,7 @@
           this.emotionTailWag = Math.sin(t * 0.13) * 0.10;
           this.emotionTailLift = 0;
           this.redDotPulse = 0;
+          // （依使用者要求移除：開心時不再叫「meow~」；只保留左右搖擺的動作）
         } else {
           // 受到威脅：尾巴快速左右擺動＋紅點一亮一暗
           this.emotionSway = 0;
@@ -1416,10 +1477,33 @@
           this.emotionTailLift = THREAT_WAG_LIFT;
           this.redDotPulse = 0.5 - 0.5 * Math.cos(t * THREAT_BLINK_SPEED);
           this.walkCycle += 0.06;   // 四肢微微躁動
+          // 擺尾很快（週期 2π/0.5 ≈ 12.6 幀）：每完成一次左右擺動就一聲咖沙，
+          // 所以咖沙咖沙會非常急促
+          const wagCyc = Math.floor(t * THREAT_WAG_SPEED / TWO_PI);
+          if (wagCyc !== this._lastWagCyc) {
+            this._lastWagCyc = wagCyc;
+            playLeafRustle(1);
+          }
         }
       }
 
+      /* 每幀推進呼吸相關的狀態：
+         1) chestBreath —— 胸口鼓起／縮回的包絡（-1~1），**與呼吸音同步**：
+            吸 4 秒鼓起 → 停 2 秒 → 吐 4 秒縮回 → 停 2 秒。
+            以前這個起伏只在「靜止 WAITING／手動靜止／水池／牆頂」才推進，
+            一爬行胸口就凍住，與固定節奏的呼吸音對不上 → 現在全程推進。
+         2) breathePhase —— 只給水池游泳的身體起伏用，維持原本的較慢速率。 */
+      advanceBreathe() {
+        const inPool = this.state === 'POOL_SINKING' || this.state === 'POOL_SWIMMING' ||
+                       this.state === 'POOL_SOAK' || this.state === 'POOL_RISING' ||
+                       this.state === 'POOL_CLIMBING_OUT';
+        this.breathePhase += inPool ? 0.022 : 0.05;
+        this.chestBreath = getBreathEnvelope();
+      }
+
       updateManual() {
+        this.syncWalkRustle();   // 走路甩尾：每甩一側一聲樹葉「咖沙」
+        this.advanceBreathe();   // 胸部呼吸：手動模式也全程起伏
         // 攻擊動作中：交給攻擊流程，玩家這段時間不能移動（攻擊完才恢復）
         if (this.state === 'ATTACK') {
           this.updateAttack();
@@ -1491,7 +1575,7 @@
           this.speed = 0;
           this.isMoving = false;
           this.isTurning = false;
-          this.breathePhase += 0.05;
+          //（呼吸相位改由 advanceBreathe() 在每幀開頭統一推進）
         }
 
         this.pos.z = this.groundHeightAt(this.pos.x, this.pos.y);
@@ -1989,6 +2073,8 @@
       }
 
       update(enabled) {
+        this.syncWalkRustle();   // 走路甩尾：每甩一側一聲樹葉「咖沙」
+        this.advanceBreathe();   // 胸部呼吸：漫遊模式也全程起伏（含攻擊／情緒的提前 return 之前）
         // 攻擊動作：即使漫遊被暫停也要把動作播完（由玩家按鈕觸發）
         if (this.state === 'ATTACK') {
           this.updateAttack();
@@ -2049,7 +2135,7 @@
             this.state === 'POOL_SOAK' || this.state === 'POOL_RISING' ||
             this.state === 'POOL_CLIMBING_OUT') {
           this.isTurning = false;
-          this.breathePhase += 0.022;
+          //（呼吸相位改由 advanceBreathe() 統一推進，水池仍用較慢的 0.022）
 
           if (this.state === 'POOL_SINKING') {
             // 身體保持水平，慢慢往下沉；頭同時往上抬到 30 度
@@ -2342,7 +2428,7 @@
           this.pos.x = WALL_FLUSH_X;
           this.pos.z = WALL_TOP_LIMIT - WALL_TURN_DROP;
           this.pos.y = this.launchBaseY;
-          this.breathePhase += 0.04;
+          //（呼吸相位改由 advanceBreathe() 統一推進）
         } else if (this.state === 'WALL_TOP_PAUSE') {
           // 頭下腳上貼在牆頂，完全靜止蓄力 0.5 秒
           this.isMoving = false;
@@ -2577,7 +2663,7 @@
           this.isMoving = false;
           this.isTurning = false;
           this.waitTimer--;
-          this.breathePhase += 0.05;
+          //（呼吸相位改由 advanceBreathe() 統一推進）
 
           if (this.waitTimer <= 0) {
             this.startNewMove();
@@ -2779,8 +2865,8 @@
           translate(28, 0, 0);
         }
 
-        // 停頓時微幅呼吸感
-        let breatheOffset = (!this.isMoving && this.climbPitch === 0 && !this.isGliding) ? sin(this.breathePhase) * 0.6 : 0;
+        // 軀幹呼吸起伏：全程作用（爬行／滑翔／攻擊時胸口也照常鼓起，且與呼吸音同節奏）
+        let breatheOffset = this.chestBreath * 0.6;
 
         const grayTorso = color(140, 144, 150);
         const grayHead  = color(155, 160, 166);
@@ -3004,8 +3090,8 @@
         }
         if (poolFade <= 0.01) return;
 
-        // 與 render() 相同的呼吸起伏（影響軀幹 Y 方向尺寸）
-        const breatheOffset = (!this.isMoving && this.climbPitch === 0 && !this.isGliding) ? sin(this.breathePhase) * 0.6 : 0;
+        // 與 render() 相同的呼吸起伏（影響軀幹 Y 方向尺寸）——同樣全程作用、同節奏
+        const breatheOffset = this.chestBreath * 0.6;
         const halfY = (42 + breatheOffset) / 2;
 
         push();
@@ -3237,7 +3323,7 @@
         }
 
         // 2. 軀幹側邊附著點 (牢牢錨定在軀幹外壁，不隨腳旋轉而縮進體內或脫離)
-        let trunkY = mountY + (!this.isMoving && !this.isGliding ? sin(this.breathePhase) * 0.3 * side : 0);
+        let trunkY = mountY + this.chestBreath * 0.3 * side;   // 跟著胸口起伏，四肢才不會脫離軀幹
         let trunkX = -8;
 
         // 3. 腋下關節附著點 (前腳根部與軀幹相接處)
@@ -3636,6 +3722,515 @@
       creature.startAttack(dir);
     }
 
+    /* ===================================================================
+       開心情緒的叫聲：慵懶的貓叫「meow~meow~meow~」——用 Web Audio 即時合成，不需外部音檔。
+       ★2026-12-08 依使用者要求：開心時已不再觸發本函式（updateEmotion 裡的
+         if (t % WA_CALL_FRAMES === 0) playWaCall(); 已移除）。
+         函式本身保留，方便日後要加回來，也供離線測試（ctxOverride）驗證。
+       - 每 2 秒（WA_CALL_FRAMES = 120 幀）一聲，正好＝一聲長音的長度
+       - 收尾與下一声的起音線性互補、交疊 0.20 秒 → 總音量恆定，黏成一串沒有接縫
+       - 慵懶貓叫的音色設計：
+         鋸齒波基頻 400→500→320 Hz（起音微揚後長長下垂＝拖腔）
+         ＋雙共振峰嘴型（F1 700→450、F2 1700→760，像貓張嘴拉長音）
+         ＋0.4 秒後才加入的 4.5Hz 慢顫音＋輕微雙聲部＋一點氣息噪聲
+         ＋功率恆定的交疊包絡（黏合）；柔化處理避免喇叭感，也沒有回聲
+       情緒一停，不再排新聲音，已排的短音自然結束。
+       =================================================================== */
+    let waCtx = null;
+
+    function ensureWaContext() {
+      try {
+        if (!waCtx) {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if (!AC) return null;
+          waCtx = new AC();
+        }
+        // 瀏覽器自動播放政策：必須在使用者操作（按鈕／按鍵）中恢復才會出聲
+        if (waCtx.state === 'suspended') waCtx.resume().catch(() => {});
+        return waCtx;
+      } catch (e) { return null; }
+    }
+
+    // 發出一聲慵懶的貓叫「meow~」：2 秒一聲，起音微揚後長長下垂（拖腔）。
+    // 慵懶感的來源：
+    // - 基頻 400→500→320 Hz：起音輕揚後一路下滑，越叫越沒力
+    // - 雙共振峰嘴型（F1 700→450、F2 1700→760）＝像貓張嘴拉長音的「ow~」
+    // - 0.4 秒後才慢慢加入的 4.5Hz 慢顫音；起音快速張嘴、之後緩緩收合
+    // - 一點帶通氣息噪聲（有機感），音色柔化避免喇叭感
+    // 「黏」的關鍵：起音／收尾用 √ 曲線（分段線性）互補，
+    // 交疊時兩個聲部的功率相加恆定 → 聽不出接縫。
+    // whenOffset＝離線測試用的排程偏移（秒）。
+    function playWaCall(ctxOverride, whenOffset) {
+      window.__waCount = (window.__waCount || 0) + 1;   // 測試用計數
+      const ctx = ctxOverride || ensureWaContext();
+      if (!ctx) return;
+      try {
+        const t0 = ctx.currentTime + 0.02 + (whenOffset || 0);
+        const dur = 2.0;                         // 一聲的間隔（＝長音長度）
+
+        // 基頻：起音微揚 → 長長下垂的拖腔（懶散的貓叫）
+        const osc = ctx.createOscillator();
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(400, t0);
+        osc.frequency.exponentialRampToValueAtTime(500, t0 + 0.15);   // 起音輕揚「喵～」
+        osc.frequency.exponentialRampToValueAtTime(320, t0 + dur);    // 一路下垂＝拖腔
+
+        // 輕微雙聲部（+6 音分）：有機的厚度，比較像真的喉音
+        const osc2 = ctx.createOscillator();
+        osc2.type = 'sawtooth';
+        osc2.detune.value = 6;
+        osc2.frequency.setValueAtTime(400, t0);
+        osc2.frequency.exponentialRampToValueAtTime(500, t0 + 0.15);
+        osc2.frequency.exponentialRampToValueAtTime(320, t0 + dur);
+        const osc2G = ctx.createGain();
+        osc2G.gain.value = 0.45;
+
+        // 慢速顫音：0.4 秒後才慢慢加入（懶散的搖曳）
+        const vib = ctx.createOscillator();
+        vib.type = 'sine';
+        vib.frequency.value = 4.5;
+        const vibAmt = ctx.createGain();
+        vibAmt.gain.setValueAtTime(0, t0);
+        vibAmt.gain.linearRampToValueAtTime(12, t0 + 0.40);   // ±12 音分
+        vib.connect(vibAmt);
+        vibAmt.connect(osc.detune); vibAmt.connect(osc2.detune);
+
+        // 雙共振峰嘴型：像貓張嘴拉長音（快速張嘴 0.20 秒 → 緩緩收合：
+        // 起手不悶，接縫處下一声也已張開嘴、不會掉音量）
+        const f1 = ctx.createBiquadFilter();
+        f1.type = 'bandpass'; f1.Q.value = 2.2;
+        f1.frequency.setValueAtTime(700, t0);
+        f1.frequency.exponentialRampToValueAtTime(480, t0 + 0.20);
+        f1.frequency.exponentialRampToValueAtTime(450, t0 + dur);
+        const f2 = ctx.createBiquadFilter();
+        f2.type = 'bandpass'; f2.Q.value = 2.6;
+        f2.frequency.setValueAtTime(1700, t0);
+        f2.frequency.exponentialRampToValueAtTime(850, t0 + 0.20);
+        f2.frequency.exponentialRampToValueAtTime(760, t0 + dur);
+
+        // 柔化：削掉鋸齒波毛邊（避免喇叭感）
+        const lp = ctx.createBiquadFilter();
+        lp.type = 'lowpass'; lp.frequency.value = 2600; lp.Q.value = 0.7;
+
+        // 氣息感：一點帶通噪聲跟著音量走（呼吸／毛流的有機感）
+        if (!ctx.__waNoise) {
+          const len = Math.floor(ctx.sampleRate * 0.5);
+          const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+          const nd = buf.getChannelData(0);
+          for (let i = 0; i < len; i++) nd[i] = Math.random() * 2 - 1;
+          ctx.__waNoise = buf;
+        }
+        const nsrc = ctx.createBufferSource();
+        nsrc.buffer = ctx.__waNoise;
+        nsrc.loop = true;
+        const nbp = ctx.createBiquadFilter();
+        nbp.type = 'bandpass'; nbp.frequency.value = 1800; nbp.Q.value = 0.8;
+        const ng = ctx.createGain();
+        ng.gain.value = 0.05;
+
+        // 音量包絡：起音與收尾都用 √ 曲線的分段線性近似（0.20 秒窗口）。
+        // 兩個獨立聲部交疊時「功率相加恆定」→ 接縫處 RMS 不凹陷（黏）。
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.0001, t0);
+        g.gain.linearRampToValueAtTime(0.15, t0 + 0.05);
+        g.gain.linearRampToValueAtTime(0.212, t0 + 0.10);
+        g.gain.linearRampToValueAtTime(0.26, t0 + 0.15);
+        g.gain.linearRampToValueAtTime(0.30, t0 + 0.20);
+        g.gain.setValueAtTime(0.30, t0 + dur);
+        g.gain.linearRampToValueAtTime(0.26, t0 + dur + 0.05);
+        g.gain.linearRampToValueAtTime(0.212, t0 + dur + 0.10);
+        g.gain.linearRampToValueAtTime(0.15, t0 + dur + 0.15);
+        g.gain.linearRampToValueAtTime(0.0001, t0 + dur + 0.20);
+
+        // 音量補償：共振峰濾波會衰減，放大回來與其他音效一致
+        const mkp = ctx.createGain();
+        mkp.gain.value = 2.5;
+
+        osc.connect(f1); osc2.connect(osc2G); osc2G.connect(f1);
+        f1.connect(f2); f2.connect(lp); lp.connect(g);
+        g.connect(mkp); mkp.connect(ctx.destination);
+        nsrc.connect(nbp); nbp.connect(ng); ng.connect(g);
+        osc.start(t0);   osc.stop(t0 + dur + 0.26);
+        osc2.start(t0);  osc2.stop(t0 + dur + 0.26);
+        vib.start(t0);   vib.stop(t0 + dur + 0.26);
+        nsrc.start(t0);  nsrc.stop(t0 + dur + 0.26);
+      } catch (e) { /* 沒有音效裝置就靜靜跳過，不影響動畫 */ }
+    }
+
+    /* ===================================================================
+       樹葉摩擦的「咖沙」聲（走路甩尾／受到威脅急促甩尾）。
+       - 白噪聲經帶通濾波（2.4~3.3kHz）＝樹葉沙沙的中高頻質感
+       - 兩段包絡：「咖」（短促）→ 微隙 →「沙」（較長較強）
+       - 每次隨機微調濾波頻率與播放速率，避免機械感
+       觸發時機：
+       - 走路：尾巴每甩到一側（半個擺動週期）一聲（syncWalkRustle）
+       - 受到威脅：擺尾週期只有 ~0.2 秒，咖沙聲跟著變得非常急促
+       =================================================================== */
+    function playLeafRustle(level, ctxOverride, force) {
+      window.__rustleCount = (window.__rustleCount || 0) + 1;   // 測試用計數
+      const ctx = ctxOverride || ensureWaContext();
+      if (!ctx) return;
+      // 暫停中（尚未有任何使用者互動）不排程：否則背景走路會在暫停中的
+      // context 累積一堆音效，首次互動恢復時全部同時播出、疊成一聲巨響。
+      // force=true（攻擊甩尾）是使用者操作的直接結果，允許搶先排入。
+      if (!ctxOverride && !force && ctx.state !== 'running') return;
+      try {
+        const vol = (level === undefined ? 1 : level);
+        const t0 = ctx.currentTime + 0.01;
+
+        // 白噪聲來源（每個音訊 context 快取一份）
+        if (!ctx.__waNoise) {
+          const len = Math.floor(ctx.sampleRate * 0.3);
+          const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+          const d = buf.getChannelData(0);
+          for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+          ctx.__waNoise = buf;
+        }
+        const src = ctx.createBufferSource();
+        src.buffer = ctx.__waNoise;
+        src.playbackRate.value = 0.9 + Math.random() * 0.25;   // 每次微調
+
+        // 帶通：留下樹葉摩擦的中高頻「沙沙」聲
+        const bp = ctx.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.frequency.value = 2400 + Math.random() * 900;
+        bp.Q.value = 0.7;
+
+        // 兩段包絡：「咖」（短促）→ 微隙 →「沙」（較長較強）
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.0001, t0);
+        g.gain.exponentialRampToValueAtTime(0.20 * vol, t0 + 0.012);
+        g.gain.exponentialRampToValueAtTime(0.03 * vol, t0 + 0.068);
+        g.gain.exponentialRampToValueAtTime(0.26 * vol, t0 + 0.095);
+        g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.22);
+
+        src.connect(bp); bp.connect(g); g.connect(ctx.destination);
+        src.start(t0);
+        src.stop(t0 + 0.25);
+        window.__rustleScheduled = (window.__rustleScheduled || 0) + 1;   // 真的排入音訊圖（測試用）
+      } catch (e) { /* 沒有音效裝置就靜靜跳過 */ }
+    }
+
+    /* ===================================================================
+       「體內過濾薄膜發聲構造」—— 程序化呼吸音（不使用任何外部音檔）
+       ------------------------------------------------------------------
+       解剖構造 → 合成手法的逐項對應：
+       1) 外部肉質共鳴腔：發聲器官深埋在軀幹厚實肌肉與軟組織裡，
+          上下被肉壁緊緊包覆 → 級聯低通濾波（1250Hz → 860Hz）
+          吸收掉所有刺耳高頻，再用 240Hz 的 peaking 補出胸腔隆起
+          → 「悶在體內」的胸腔悶沉共鳴。
+       2) 8 片平行濕潤過濾薄膜（兼負鼻毛功能）：間距極細、每片張力
+          與音量都有天然不對稱 → 8 個鋸齒波頻率錯開約 3~4.5Hz，
+          交出拍頻（Chorus）複音；再疊 13.5Hz 的細密顫動（濕潤黏液
+          上的快速拍打）與 0.9Hz 的張力起伏。
+       3) 吸吐氣流（同一條氣道、方向相反 → 氣體有進有出）：
+          吸氣＝先出「高阻力細縫摩擦聲」（白噪經 1150→2050Hz 帶通，
+          越抽越用力），隨後（0.18 秒後）薄膜才被逼出高頻拍打；
+          呼氣＝薄膜順氣流方向貼平鬆弛 → 完全不排程任何震盪器，
+          只走氣流：低沉吐氣風聲＋空洞肉管共鳴＋細縫吐氣
+          （900~1350Hz，與吸氣同一條縫、方向相反、由強轉弱）。
+          吸／呼音量調到幾乎對稱（實測 RMS 比約 1.3），
+          聽起來才會是清楚的「一吸一吐」。
+       4) 觸發：draw() 每幀呼叫 updateBreathSound()，由獨立的呼吸時鐘驅動
+          ——每 BREATH_HALF + BREATH_PAUSE（4.0 + 2.0 ＝ 6.0 秒）排一次、吸／呼交替，
+           中間各留 2 秒的靜默，與胸部動畫完全解耦
+          → 不論生物在爬行、靜止還是滑翔，都維持規律的「一吸一吐」。
+       =================================================================== */
+
+    const BREATH_HALF = 4.0;      // 一吸（或一吐）的聲音長度（秒）→ 原本 1.0，2026-12-09 調到 2.0，
+                                  // 2026-12-10 再調慢 0.5 倍 → 4.0
+    const BREATH_PAUSE = 2.0;     // 吸完、吐完各停 2 秒（使用者要求的間隔）
+                                  // → 實際排程間隔 = BREATH_HALF + BREATH_PAUSE = 6.0 秒一口
+    let breathNextAt = -1;        // 下一次排程的 ctx.currentTime；-1＝尚未起算
+    let breathKind = 'in';        // 下一次要排的是吸氣 'in' 還是呼氣 'out'
+    let breathGridOrigin = -1;    // 本輪呼吸網格的原點（ctx.currentTime）；胸口起伏與聲音共用它
+    const chestWallOrigin =       // 還沒喚醒音訊時，胸口自己跑的牆上時鐘原點
+      (typeof performance !== 'undefined' && performance.now)
+        ? performance.now() / 1000 : Date.now() / 1000;
+
+    // 肉質共鳴腔：每個 AudioContext 只建一次（濾波器可重複給多次呼吸共用）
+    function getBreathChain(ctx) {
+      if (!ctx.__breathChain) {
+        const input = ctx.createGain();
+        // 第一道肉壁：厚實肌肉的低通——砍掉刺耳高頻
+        const wall = ctx.createBiquadFilter();
+        wall.type = 'lowpass';
+        wall.frequency.value = 1250;
+        wall.Q.value = 0.8;
+        // 第二道：狹長肉質管道再收一次 → 聲音更「悶在體內」
+        const tube = ctx.createBiquadFilter();
+        tube.type = 'lowpass';
+        tube.frequency.value = 860;
+        tube.Q.value = 0.6;
+        // 胸腔共鳴：低頻肉腔隆起（濕潤黏稠的厚度）
+        const chest = ctx.createBiquadFilter();
+        chest.type = 'peaking';
+        chest.frequency.value = 240;
+        chest.Q.value = 1.1;
+        chest.gain.value = 7;
+        // 最後一道高頻軟化：消除任何「電子合成感」
+        const soft = ctx.createBiquadFilter();
+        soft.type = 'lowpass';
+        soft.frequency.value = 3000;
+        soft.Q.value = 0.4;
+        const out = ctx.createGain();
+        out.gain.value = 0.5;                     // 呼吸整體音量（低於叫聲／咖沙聲）
+        input.connect(wall); wall.connect(tube); tube.connect(chest);
+        chest.connect(soft); soft.connect(out); out.connect(ctx.destination);
+        ctx.__breathChain = { input: input, out: out };
+      }
+      return ctx.__breathChain;
+    }
+
+    // 1 秒白噪聲快取（細縫摩擦／吐氣風聲／黏液咕嚕共用同一份）
+    function getBreathNoise(ctx) {
+      if (!ctx.__breathNoise) {
+        const len = Math.floor(ctx.sampleRate * 1.0);
+        const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+        const d = buf.getChannelData(0);
+        for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+        ctx.__breathNoise = buf;
+      }
+      return ctx.__breathNoise;
+    }
+
+    /* 吸氣：細縫摩擦聲先起 → 8 片薄膜高頻拍打（帶拍頻複音）＋濕潤咕嚕 */
+    function scheduleBreathIn(ctx, t0, level) {
+      const chain = getBreathChain(ctx);
+      const buf = getBreathNoise(ctx);
+      const dur = 3.68;            // = 4.0 秒一拍 × 0.92（吸氣佔滿一拍，前後留一點緩衝）
+      const LV = Math.max(0.0001, (level === undefined ? 1 : level));
+
+      // ---- ① 細縫摩擦聲：外部空氣被強行抽過極細的濕縫（高阻力）----
+      const fr = ctx.createBufferSource();
+      fr.buffer = buf;
+      fr.loop = true;
+      fr.playbackRate.value = 0.92 + Math.random() * 0.16;
+      const frBp = ctx.createBiquadFilter();
+      frBp.type = 'bandpass';
+      frBp.Q.value = 1.7;
+      frBp.frequency.setValueAtTime(1150, t0);
+      frBp.frequency.linearRampToValueAtTime(2050, t0 + 1.68);   // 越抽越用力（4 秒一拍）
+      frBp.frequency.linearRampToValueAtTime(1700, t0 + dur);
+      const frG = ctx.createGain();
+      frG.gain.setValueAtTime(0.0001, t0);
+      frG.gain.exponentialRampToValueAtTime(0.46 * LV, t0 + 0.055);   // 先出阻力聲
+      frG.gain.setValueAtTime(0.46 * LV, t0 + 0.30);
+      frG.gain.exponentialRampToValueAtTime(0.12 * LV, t0 + 2.80);
+      frG.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      fr.connect(frBp); frBp.connect(frG); frG.connect(chain.input);
+
+      // ---- ② 8 片平行濕潤薄膜的高頻拍打（摩擦聲之後才加入）----
+      const memG = ctx.createGain();
+      memG.gain.setValueAtTime(0.0001, t0);
+      memG.gain.setValueAtTime(0.0001, t0 + 0.18);                 // 薄膜延遲起震
+      memG.gain.exponentialRampToValueAtTime(0.34 * LV, t0 + 0.44);
+      memG.gain.setValueAtTime(0.34 * LV, t0 + 3.00);              // 平穩拍打段（4 秒一拍）
+      memG.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      // 顫動調變用的中繼增益：基礎值 1，LFO 只做加法 → 包絡歸零時不漏音
+      const wob = ctx.createGain();
+      wob.gain.value = 1;
+      memG.connect(wob); wob.connect(chain.input);
+
+      // 細密顫動：13.5Hz（濕潤黏液上的快速拍打）
+      const flutHz = 13.5 + Math.random() * 3;
+      const flut = ctx.createOscillator();
+      flut.type = 'sine';
+      flut.frequency.value = flutHz;
+      window.__breathFlutterHz = flutHz;                            // 測試用：讓驗證端知道去哪量調變
+      const flutAmt = ctx.createGain();
+      flutAmt.gain.value = 0.36;
+      flut.connect(flutAmt); flutAmt.connect(wob.gain);
+      // 張力起伏：0.9Hz 慢慢的不平整（天然不對稱）
+      const ten = ctx.createOscillator();
+      ten.type = 'sine';
+      ten.frequency.value = 0.85 + Math.random() * 0.3;
+      const tenAmt = ctx.createGain();
+      tenAmt.gain.value = 0.15;
+      ten.connect(tenAmt); tenAmt.connect(wob.gain);
+
+      const f0 = 92 + Math.random() * 10;                          // 基準拍打頻率（低沉）
+      for (let i = 0; i < 8; i++) {
+        const o = ctx.createOscillator();
+        o.type = 'sawtooth';
+        // 每片張力略不同 → 頻率錯開 3~4.5Hz → 拍頻（Chorus/Flutter）
+        const f = f0 + i * (3.0 + Math.random() * 1.6) + (Math.random() - 0.5) * 1.6;
+        o.frequency.setValueAtTime(f, t0);
+        o.frequency.linearRampToValueAtTime(f * 1.05, t0 + 1.80);  // 越抽越緊 → 上揚（4 秒一拍）
+        o.frequency.linearRampToValueAtTime(f * 1.01, t0 + dur);
+        o.detune.value = (Math.random() - 0.5) * 14;               // 天然不對稱
+        const g = ctx.createGain();
+        g.gain.value = (0.5 + Math.random() * 0.5) / 8;            // 每片音量不一
+        o.connect(g); g.connect(memG);
+        o.start(t0); o.stop(t0 + dur + 0.06);
+      }
+
+      // ---- ③ 濕潤黏液的低頻咕嚕（濕潤黏稠感）----
+      const gu = ctx.createBufferSource();
+      gu.buffer = buf;
+      gu.loop = true;
+      gu.playbackRate.value = 0.6 + Math.random() * 0.2;
+      const guBp = ctx.createBiquadFilter();
+      guBp.type = 'bandpass';
+      guBp.Q.value = 4.5;
+      guBp.frequency.setValueAtTime(300, t0);
+      guBp.frequency.linearRampToValueAtTime(430, t0 + dur);
+      const guG = ctx.createGain();
+      guG.gain.setValueAtTime(0.0001, t0);
+      guG.gain.exponentialRampToValueAtTime(0.17 * LV, t0 + 0.25);
+      guG.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      gu.connect(guBp); guBp.connect(guG); guG.connect(chain.input);
+
+      fr.start(t0); fr.stop(t0 + dur + 0.06);
+      gu.start(t0); gu.stop(t0 + dur + 0.06);
+      flut.start(t0); flut.stop(t0 + dur + 0.06);
+      ten.start(t0); ten.stop(t0 + dur + 0.06);
+    }
+
+    /* 呼氣：薄膜單向構造 → 貼平不震動（零震盪器），只有氣流進出：
+       低沉吐氣風聲 ＋ 空洞肉管共鳴 ＋ 細縫吐氣（與吸氣同一條縫、方向相反）
+       音量與吸氣幾乎對稱，才能聽出清楚的「一吸一吐」 */
+    function scheduleBreathOut(ctx, t0, level) {
+      const chain = getBreathChain(ctx);
+      const buf = getBreathNoise(ctx);
+      const dur = 3.80;            // = 4.0 秒一拍 × 0.95（吐氣佔滿一拍）
+      const LV = Math.max(0.0001, (level === undefined ? 1 : level));
+
+      // ---- ① 低沉的吐氣風聲（氣流推開細縫排出體外）----
+      const w = ctx.createBufferSource();
+      w.buffer = buf;
+      w.loop = true;
+      w.playbackRate.value = 0.72 + Math.random() * 0.16;
+      const wLp = ctx.createBiquadFilter();
+      wLp.type = 'lowpass';
+      wLp.frequency.setValueAtTime(470, t0);
+      wLp.frequency.linearRampToValueAtTime(760, t0 + 1.40);   // 細縫被推開（4 秒一拍）
+      wLp.frequency.linearRampToValueAtTime(420, t0 + dur);
+      wLp.Q.value = 1.2;
+      const wG = ctx.createGain();
+      wG.gain.setValueAtTime(0.0001, t0);
+      wG.gain.exponentialRampToValueAtTime(0.22 * LV, t0 + 0.26);
+      wG.gain.setValueAtTime(0.22 * LV, t0 + 3.20);               // 平穩吐氣段（4 秒一拍）
+      wG.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      w.connect(wLp); wLp.connect(wG); wG.connect(chain.input);
+
+      // ---- ② 空洞感：肉質管道的低頻「呼」聲共鳴 ----
+      const h = ctx.createBufferSource();
+      h.buffer = buf;
+      h.loop = true;
+      const hBp = ctx.createBiquadFilter();
+      hBp.type = 'bandpass';
+      hBp.frequency.value = 230;
+      hBp.Q.value = 2.2;
+      const hG = ctx.createGain();
+      hG.gain.setValueAtTime(0.0001, t0);
+      hG.gain.exponentialRampToValueAtTime(0.13 * LV, t0 + 0.30);
+      hG.gain.setValueAtTime(0.13 * LV, t0 + 3.20);
+      hG.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      h.connect(hBp); hBp.connect(hG); hG.connect(chain.input);
+
+      // ---- ③ 細縫吐氣：與吸氣同一條縫、氣流方向相反（由強轉弱）----
+      // 這樣吸、呼才像是「同一條氣道裡的氣體有進有出」，
+      // 而不是吸氣有聲音、呼氣卻幾乎聽不到。
+      const sp = ctx.createBufferSource();
+      sp.buffer = buf;
+      sp.loop = true;
+      sp.playbackRate.value = 0.86 + Math.random() * 0.14;
+      const spBp = ctx.createBiquadFilter();
+      spBp.type = 'bandpass';
+      spBp.Q.value = 1.5;
+      spBp.frequency.setValueAtTime(1350, t0);                 // 起頭：氣流剛被推出細縫
+      spBp.frequency.linearRampToValueAtTime(900, t0 + 1.80);  // 越吐越沒力（4 秒一拍）
+      spBp.frequency.linearRampToValueAtTime(1050, t0 + dur);
+      const spG = ctx.createGain();
+      spG.gain.setValueAtTime(0.0001, t0);
+      spG.gain.exponentialRampToValueAtTime(0.15 * LV, t0 + 0.10);
+      spG.gain.setValueAtTime(0.15 * LV, t0 + 2.80);
+      spG.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      sp.connect(spBp); spBp.connect(spG); spG.connect(chain.input);
+
+      w.start(t0); w.stop(t0 + dur + 0.06);
+      h.start(t0); h.stop(t0 + dur + 0.06);
+      sp.start(t0); sp.stop(t0 + dur + 0.06);
+    }
+
+    /* 排程一次呼吸（kind: 'in' 吸氣 / 'out' 呼氣）。
+       與 playWaCall / playLeafRustle 相同的測試慣例：
+       可傳入 ctxOverride（OfflineAudioContext）與 whenOffset 做離線驗證。 */
+    function playBreath(kind, ctxOverride, whenOffset, level) {
+      window.__breathCount = (window.__breathCount || 0) + 1;              // 測試用計數
+      if (kind === 'out') window.__breathOutCount = (window.__breathOutCount || 0) + 1;
+      else window.__breathInCount = (window.__breathInCount || 0) + 1;
+      const ctx = ctxOverride || ensureWaContext();
+      if (!ctx) return;
+      // 暫停中不排程（與 playLeafRustle 相同：避免恢復時爆出一串疊音）
+      if (!ctxOverride && ctx.state !== 'running') return;
+      try {
+        const t0 = ctx.currentTime + 0.02 + (whenOffset || 0);
+        if (kind === 'out') scheduleBreathOut(ctx, t0, level);
+        else scheduleBreathIn(ctx, t0, level);
+        window.__breathScheduled = (window.__breathScheduled || 0) + 1;
+        if (kind === 'out') window.__breathOutScheduled = (window.__breathOutScheduled || 0) + 1;
+        else window.__breathInScheduled = (window.__breathInScheduled || 0) + 1;
+      } catch (e) { /* 沒有音效裝置就靜靜跳過 */ }
+    }
+
+    /* 胸口起伏的呼吸包絡（-1＝縮到最小、+1＝鼓到最大），給 render() 使用。
+       形狀＝與呼吸音完全同一張網格：吸氣 4 秒慢慢鼓起 → 停 2 秒 →
+       吐氣 4 秒慢慢縮回 → 停 2 秒（用 BREATH_HALF / BREATH_PAUSE，
+       改音效節奏時畫面會自動跟著變）。
+       時間軸：音訊已喚醒 → 直接讀排程的 breathGridOrigin → 與聲音**同相位**；
+       還沒喚醒 → 用牆上時鐘跑同一張網格（視覺不受自動播放政策限制，
+       所以一載入頁面胸口就在呼吸）。喚醒的瞬間最多差 1.2/42 的軀幹高度，
+       單幀看不出來。 */
+    function getBreathEnvelope() {
+      const span = BREATH_HALF + BREATH_PAUSE;                 // 6.0 秒一輪
+      let elapsed;
+      if (breathGridOrigin >= 0 && waCtx && waCtx.state === 'running') {
+        elapsed = waCtx.currentTime - breathGridOrigin;
+      } else {
+        const wallNow = (typeof performance !== 'undefined' && performance.now)
+          ? performance.now() / 1000 : Date.now() / 1000;
+        elapsed = wallNow - chestWallOrigin;
+      }
+      if (!(elapsed >= 0)) elapsed = 0;
+      const cyc = Math.floor(elapsed / span);                  // 第幾輪（0＝吸、1＝吐、2＝吸…）
+      const t = elapsed - cyc * span;                          // 輪內 0~6 秒
+      if (t < BREATH_HALF) {                                   // 有聲音的 4 秒
+        const k = t / BREATH_HALF;                             // 0~1
+        const lin = (cyc % 2 === 0) ? (k * 2 - 1) : (1 - k * 2);   // 吸：-1→+1；吐：+1→-1
+        return Math.sin(lin * Math.PI / 2);                    // 端點放慢 → 像真的擴胸
+      }
+      return (cyc % 2 === 0) ? 1 : -1;                         // 靜默 2 秒：停在剛結束的極值
+    }
+
+    /* 每幀由 draw() 呼叫：由獨立的呼吸時鐘排出規律的「一吸一吐」。
+       不再依賴 creature.breathePhase；現在以 ctx.currentTime 當時鐘，
+       每 BREATH_HALF + BREATH_PAUSE 秒固定排一次、吸／呼交替 → 全程節奏一致。
+       胸口動畫（getBreathEnvelope）共用同一張網格，所以畫面與聲音同相位。
+       自動播放政策不變：context 還沒被使用者喚醒就不排程，並把時鐘歸零，
+       喚醒後從頭開始算，不會把暫停期間的呼吸一次補發。 */
+    function updateBreathSound() {
+      if (!creature) return;
+      if (!waCtx || waCtx.state !== 'running') {
+        breathNextAt = -1;                            // 未互動／被暫停：重置時鐘
+        breathGridOrigin = -1;                        // 胸口退回牆上時鐘（視覺照常呼吸）
+        return;
+      }
+      const now = waCtx.currentTime;
+      if (breathNextAt < 0) {                         // 剛起算：先等一下再排第一口
+        breathNextAt = now + 0.15;
+        breathGridOrigin = breathNextAt;              // 胸口與第一口吸氣從這裡開始同相位
+        breathKind = 'in';
+        return;
+      }
+      if (now < breathNextAt) return;                 // 還沒到時間
+      try { playBreath(breathKind); } catch (e) { /* 靜靜跳過 */ }
+      breathKind = (breathKind === 'in') ? 'out' : 'in';
+      breathNextAt += BREATH_HALF + BREATH_PAUSE;   // 一口 4 秒 + 停 2 秒（網格不漂移）
+      if (breathNextAt <= now) breathNextAt = now + BREATH_HALF + BREATH_PAUSE;   // 落後太多就重設，避免連排
+    }
+
     // 情緒動作：按一次開始（會一直重複），再按一次停止
     // （右側介面的「開心」「受到威脅」按鈕，或手動模式下按 Z / C）
     function toggleEmotion(name) {
@@ -3701,10 +4296,11 @@
         return;
       }
       if (creature.emotionName) {
-        const label = (creature.emotionName === 'HAPPY')
-          ? '開心：身體以 sin 曲線平滑地左右搖擺 ±30 度，持續重複 😄'
-          : '受到威脅：尾巴快速左右擺動、頭上紅點一閃一閃 ⚠️';
-        statusEl.innerHTML = `狀態：<b style="color:#fbbf24">${label}</b> | 座標：[X:${creature.pos.x.toFixed(0)}, Y:${creature.pos.y.toFixed(0)}, Z:${creature.pos.z.toFixed(0)}]`;
+        if (creature.emotionName === 'HAPPY') {
+          statusEl.innerHTML = '';   // 開心：不顯示「狀態：開心：…」那行（依使用者要求移除）
+        } else {
+          statusEl.innerHTML = `狀態：<b style="color:#fbbf24">受到威脅：尾巴快速左右擺動、頭上紅點一閃一閃 ⚠️</b> | 座標：[X:${creature.pos.x.toFixed(0)}, Y:${creature.pos.y.toFixed(0)}, Z:${creature.pos.z.toFixed(0)}]`;
+        }
         return;
       }
       if (manualMode) {
