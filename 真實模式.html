@@ -281,7 +281,16 @@
     <div class="btn-group">
       <button id="btn-colony" onclick="toggleColony()">族群系統：關</button>
     </div>
-    <div class="ctrl-hint">滾輪縮放 · 左鍵拖曳旋轉<br>手動模式／自行動作時鏡頭跟隨生物<br>走進大門缺口會被隱形空氣牆擋住</div>
+    <div class="btn-group">
+      <button id="btn-survival" onclick="startSurvivalMode()">競爭模式 ➔ 生存</button>
+    </div>
+    <div class="btn-group">
+      <button id="btn-courtship" onclick="startCourtshipMode()">競爭模式 ➔ 求偶</button>
+    </div>
+    <div class="btn-group">
+      <button id="btn-observe" onclick="toggleObserveMode()">觀察模式：關</button>
+    </div>
+    <div class="ctrl-hint">滾輪縮放 · 左鍵拖曳旋轉<br>觀察模式：按住中鍵拖曳移動地圖<br>手動模式／自行動作時鏡頭跟隨生物<br>走進大門缺口會被隱形空氣牆擋住</div>
   </div>
 
   <script>
@@ -350,9 +359,9 @@
     const BABY_SCALE = 0.306;     // 孩子縮小比例（原 0.34 縮小為 0.9 倍）
 
     /* ==== 2026-12-19 族群系統（使用者指定）====
-       按「族群系統」會在地圖隨機位置生成 20~30 隻同種生物：
+       按「族群系統」會在地圖隨機位置生成 50~60 隻同種生物（2026-12-25 由 20~30 上調）：
        - 雌雄比例 1:1（奇數時雄性多一隻），位置打亂不會同性別聚在一起
-       - 雌性中「帶孩子」的比例每次生成隨機指定（0%~100%）
+       - 雌性中「帶孩子」的比例每次生成隨機指定（0%~100%），但帶子雌性保底 ≥ 3 隻（2026-12-25）
        - 成員各自自由漫遊，並隨機排程爬牆（頂端滑翔／頂端下爬）、游泳、開心
        - 攻擊／受到威脅的行為留待後續補上
        成員一律不出聲（走路咖沙、呼吸、開心都不觸發音效）、不寫入主角的軌跡。 */
@@ -361,8 +370,8 @@
     let colonyMales = 0;         // 目前族群的雄性隻數（按鈕顯示用）
     let colonyFemales = 0;       // 目前族群的雌性隻數
     let colonyBabies = 0;        // 目前族群中帶孩子的雌性隻數
-    const COLONY_MIN = 20;           // 最少生成隻數
-    const COLONY_MAX = 30;           // 最多生成隻數
+    const COLONY_MIN = 50;           // 最少生成隻數（2026-12-25 由 20 上調）
+    const COLONY_MAX = 60;           // 最多生成隻數（2026-12-25 由 30 上調）
     const COLONY_MIN_GAP = 520;      // 生成時彼此的最小間距（約 3.3 個身長）
     const COLONY_HERO_GAP = 700;     // 與主角的最小間距（避免一出生就疊在一起）
     const COLONY_SWIM_MAX_DIST = 6000;  // 離護城河多近才會安排「走去游泳」（太遠不排程，
@@ -390,6 +399,68 @@
     const TAIL_HIT_DIST = 300;           // 甩尾命中判定距離（尾尖掃掠範圍）
     const TAIL_HIT_ARC = 0.75;           // 命中判定角度容差（±43 度，包住 7~9 框的掃掠範圍）
     const FIGHT_FACE_TURN = 0.15;        // 被打斷／對峙時「很快地轉向面對」的轉速（rad/幀）
+    // 2026-12-26：出手前的「對位」容差。兩隻必須幾乎正對彼此，轉 90 度後才會平行側身
+    //（膠囊最小中心距 60）；帶著誤差出手會斜著錯開，碰撞解算把距離停在 77~108、尾巴掃不到。
+    const FIGHT_FACE_TOLERANCE = 0.12;   // 面向誤差小於此（≈7 度）才准甩尾
+
+    // 2026-12-25 使用者需求：打架時兩隻要真的靠近到（正常長度的）尾巴甩得到彼此
+    const FIGHT_CLOSE_DIST = 156;        // 開打前對峙／走近的中心距上限（＝兩隻頭對頭時膠囊碰撞的最小中心距）
+    // 2026-12-25 使用者澄清：不要尾巴伸長，改成甩尾時雙方「踏近」縮短距離。
+    // 側身後膠囊允許中心距降到 60；踏到 64 停下（留一點餘裕），正常長度 72 的尾巴就真的掃進對手身體。
+    const FIGHT_SWING_DIST = 64;         // 甩尾時雙方踏近的目標中心距（側身平行時膠囊最小距 60 + 4）
+    const FIGHT_LUNGE_STEP = 6;          // 每幀每隻朝對手踏近的最大距離（逐幀連續平移，非瞬移）
+    // 2026-12-25：打架區淨空 —— 第三隻（定格者／錨點／待命者／慶祝者…）離兩隻連線太近就把兩隻頂開，
+    // 踏不進 64、甩尾永遠空揮。開打前先檢查；被卡住時兩隻一起往側面換到乾淨的位置（用走的）。
+    const FIGHT_ZONE_R = 125;            // 第三隻中心到兩隻連線的距離小於此值＝卡住打架區
+    const FIGHT_RELOCATE_STEP = 140;     // 換位置時兩隻一起橫移的距離
+    const FIGHT_RELOCATE_TIMEOUT = 420;  // 換位置最多走幾幀（走不到就放棄這次換位）
+
+    /* ---- 2026-12-24 競爭模式（生存）：搶裝置的「頭碰頭」 ---- */
+    const HEAD_TOUCH_DIST = 156;         // 頭碰頭距離（兩顆頭貼上的中心距＝膠囊頭對頭最小距 156）
+    const HEAD_APPROACH_TIMEOUT = 2400;  // 冠軍走向目標頭碰頭的逾時（40 秒；挑目標時有淨空檢查，正常幾百幀就到）
+    const STEAL_APPROACH_TIMEOUT = 3600; // 搶裝置戰雙方走近的逾時（60 秒）
+    const HEAD_TOUCH_FRAMES = 60;        // 頭碰頭停留 1 秒後轉移裝置
+    /* 2026-12-25 使用者需求：裝置轉移不是瞬間完成，先在原個體頭上浮起約一個體高
+       → 等高度飄到新個體頭部上方 → 再往下落到新個體頭上（各段 smoothstep，接縫速度 0） */
+    const DEVICE_FLY_LIFT = 22;          // 浮起高度（約一個生物高度）
+    const DEVICE_FLY_RISE = 42;          // 上升 0.7 秒
+    const DEVICE_FLY_CROSS = 60;         // 水平飄移 1 秒
+    const DEVICE_FLY_DESC = 42;          // 下降 0.7 秒
+
+    /* ---- 2026-12-27 競爭模式第二分支「求偶」 ----
+       流程：① 抽出族群雄性的 30~50%（湊成偶數）兩兩一組，每組配一隻雌性；
+             ② 兩隻雄性同時走到那隻雌性面前 → 一起對她做開心動作；
+             ③ 兩隻雄性面對面互相「受到威脅」→ 開始打架；
+             ④ 打輸的直接走開（回復一般漫遊），打贏的轉過來面對觀戰的雌性；
+             ⑤ 贏家與雌性一起開心 → 互相靠近 → 各自轉 180 度背對對方
+                （尾巴都朝中間、疊在一起）停一段時間 → 分開，該組結束。 */
+    const COURT_FACE_DIST = 220;         // 雌性面前的停靠中心距（兩隻雄性站位的半徑）
+    const COURT_GREET_ANGLE = 0.61;      // 兩隻雄性在她面前左右分開的角度（±35°）
+    const COURT_ARRIVE_DIST = 24;        // 走到目標點的容差（走路到點門檻是 16）
+    const COURT_TURN = 0.12;             // 求偶中「原地轉向面對」的角速度（rad/幀）
+    const COURT_GREET_LEN = 150;         // 雄性對雌性開心 2.5 秒 @60fps
+    const COURT_HAPPY_LEN = 150;         // 贏家＋雌性一起開心 2.5 秒
+    const COURT_PAIR_DIST = 160;         // 兩隻互相靠近的距離（背對背時尾巴重疊 40 單位）
+    const COURT_TAIL_HOLD = 180;         // 尾巴疊在一起停 3 秒
+    // 2026-12-27 壓測修正：尾疊前後若被「路過的族人」推離（走路的人不會避開站著的參與者，
+    // 碰撞解算會一直把其中一隻推著走 → 背對距離拉到 200 以上、整段 HOLD 都沒疊到），
+    // 就退回 APPROACH2 重新走近再轉一次；最多重試這麼多次（之後照常 HOLD，靠輪次逾時收尾）。
+    const COURT_TAIL_RETRY_MAX = 5;
+    // 2026-12-27 使用者需求①：打贏後「兩隻先分開一小步」才做輸家／贏家的動作。
+    // 每隻朝遠離對方的方向走這麼多單位（膠囊最小間距 60、身體全長 156 → 一小步約 0.65 身長）。
+    const COURT_SPLIT_STEP = 100;
+    // 分開這一小步的逾時（被地形擋／在收招走不動時，最多罰站這麼多幀就照常往下走）
+    const COURT_SPLIT_TIMEOUT = 360;
+    const COURT_APPROACH_TIMEOUT = 1500; // 走到目標點的基礎逾時（25 秒）
+    // 逼近逾時換算用的保守步速（單位/幀）。2026-12-27 壓測校正：maxSpeed = 2.2，
+    // 直線平均約 1.8、繞路最慢 1.35 —— 原值 3 太樂觀，遠路一定走到逾時 →
+    // 打架打在天邊、APPROACH2 走不回來 → TAIL_HOLD 沒疊到尾巴。
+    const COURT_WALK_RATE = 1.2;
+    const COURT_GROUP_TIMEOUT = 44000;   // 單組總逾時（733 秒）＝安全網
+    const COURT_ROUND_TIMEOUT = 56000;   // 整輪求偶總逾時
+    const COURT_PAIR_MAX = 9000;         // 配對最大間距：太遠的不硬配（能配幾組就配幾組）
+    const COURT_MALE_RATIO_LO = 0.30;    // 參加求偶的雄性比例下限
+    const COURT_MALE_RATIO_HI = 0.50;    // 參加求偶的雄性比例上限
 
     /* ---- 2026-12-19 修正③：陸地上的身體碰撞（不再互相穿過）----
        2026-12-24 修正④：擴到「水上」—— 水中泡澡流程的狀態也參與碰撞，
@@ -399,9 +470,11 @@
     const COLLIDE_R = 30;               // 膠囊半徑（身體半寬）
     const COLLIDE_A = 78 - COLLIDE_R;   // 膠囊線段半長（a + R = 78 ＝ 半身長 156）
     // 「站在陸地上」的白名單狀態（爬牆／騰空不參與）
+    // SURVIVAL_FROZEN＝競爭模式打輸定格者：一樣有碰撞箱（每隻生物都有）
     const COLLIDE_LAND_STATES = {
       CRAWLING: 1, WAITING: 1, ALIGNING_TURN: 1, MANUAL: 1,
-      WALL_TURNING: 1, APPROACHING_WALL: 1, GLIDE_LANDED: 1, ATTACK: 1
+      WALL_TURNING: 1, APPROACHING_WALL: 1, GLIDE_LANDED: 1, ATTACK: 1,
+      SURVIVAL_FROZEN: 1
     };
     // 「泡在水裡」的白名單狀態（2026-12-24 修正④：水中一樣有碰撞箱）
     const COLLIDE_WATER_STATES = {
@@ -772,6 +845,8 @@
       const canvas = createCanvas(container.clientWidth, container.clientHeight, WEBGL);
       canvas.parent('canvas-container');
       document.oncontextmenu = () => false;
+      // 觀察模式用「按住中鍵拖曳」移動地圖：擋掉瀏覽器中鍵自動捲動的預設行為
+      window.addEventListener('mousedown', function (e) { if (e.button === 1) e.preventDefault(); });
 
       // 在 XY 平面出生 (Z 永遠固定為 0)
       creature = new SmoothAlignCrawler(0, 0);
@@ -964,8 +1039,76 @@
     // 鏡頭是否需要跟著生物平移：
     // 真實模式的鏡頭永遠跟隨生物（漫遊時也一樣），否則鏡頭停在原地、
     // 生物一旦走到畫面外就看不到它；左鍵拖曳仍可繞著生物旋轉視角。
+    // 2026-12-24 觀察模式：開啟後脫離生物、鏡頭改由 updateObserveCamera 自由控制。
     function cameraFollowActive() {
-      return true;
+      return !observeMode;
+    }
+
+    /* ==============================================================
+       觀察模式（2026-12-24 使用者需求）：
+       按下「觀察模式」後玩家脫離自己控制的那隻生物，
+       按住滑鼠中鍵拖曳即可自由移動地圖（眼睛與注視點沿地面同步平移、
+       視線方向與高度不變）；滾輪縮放走原本的 zoomCamera（非跟隨分支）。
+       2026-12-25 追加：按住左鍵拖曳＝以目前注視點為中心旋轉視角（與手動
+       跟隨鏡頭相同的 yaw/pitch 手感，右鍵仍不作用）。
+       ============================================================== */
+    let observeMode = false;
+
+    function toggleObserveMode() {
+      observeMode = !observeMode;
+      manualCamReady = false;   // 進入／離開都重新取樣鏡頭狀態，銜接才不會跳
+      const btn = document.getElementById('btn-observe');
+      if (btn) {
+        btn.textContent = observeMode ? '觀察模式：開' : '觀察模式：關';
+        btn.classList.toggle('active', observeMode);
+      }
+    }
+
+    function updateObserveCamera() {
+      if (typeof _renderer === 'undefined') return;
+      const cam = _renderer._curCamera;
+      if (!cam) return;
+      let ex = cam.eyeX, ey = cam.eyeY, ez = cam.eyeZ;
+      let tx = cam.centerX, ty = cam.centerY, tz = cam.centerZ;
+      // 2026-12-25 左鍵拖曳：以注視點為中心旋轉視角（無狀態推導，與平移／縮放相容）
+      if (mouseIsPressed && mouseButton === LEFT && (movedX || movedY)) {
+        const ux0 = cam.upX, uy0 = cam.upY, uz0 = cam.upZ;
+        const ul = Math.hypot(ux0, uy0, uz0) || 1;
+        const ux = ux0 / ul, uy = uy0 / ul, uz = uz0 / ul;
+        const vx = ex - tx, vy = ey - ty, vz = ez - tz;
+        const dist = Math.hypot(vx, vy, vz) || 1;
+        // 以目前 up 方向為環繞軸建立基準 A/B（同 initManualCamera）
+        const alongUp = vx * ux + vy * uy + vz * uz;
+        let ax = vx - ux * alongUp, ay = vy - uy * alongUp, az = vz - uz * alongUp;
+        const al = Math.hypot(ax, ay, az);
+        if (al > 1e-4) {
+          ax /= al; ay /= al; az /= al;
+          const bx = uy * az - uz * ay, by = uz * ax - ux * az, bz = ux * ay - uy * ax;
+          let yaw = Math.atan2(vx * bx + vy * by + vz * bz, vx * ax + vy * ay + vz * az);
+          let pitch = Math.asin(constrain(alongUp / dist, -1, 1));
+          yaw -= movedX * 0.006;
+          pitch = constrain(pitch - movedY * 0.006, -1.45, 1.45);
+          const cp = Math.cos(pitch), sp = Math.sin(pitch);
+          const cy = Math.cos(yaw), sy = Math.sin(yaw);
+          ex = tx + dist * (cp * (cy * ax + sy * bx) + sp * ux);
+          ey = ty + dist * (cp * (cy * ay + sy * by) + sp * uy);
+          ez = tz + dist * (cp * (cy * az + sy * bz) + sp * uz);
+        }
+      }
+      // 中鍵拖曳：地圖跟著游標走 → 鏡頭往反方向平移（純平移，視線方向不變）
+      if (mouseIsPressed && mouseButton === CENTER && (movedX || movedY)) {
+        let fx = tx - ex, fy = ty - ey;
+        const fl = Math.hypot(fx, fy) || 1;
+        fx /= fl; fy /= fl;                 // 視線在地面（XY 平面）上的投影＝地面前向
+        const rx = fy, ry = -fx;            // 地面右向量（前向 × 世界 Z 軸）
+        const dist = Math.hypot(ex - tx, ey - ty, ez - tz) || 700;
+        const k = dist * 0.0015;            // 與縮放連動：拉遠時拖曳位移也放大
+        const gx = rx * (-movedX * k) + fx * (movedY * k);
+        const gy = ry * (-movedX * k) + fy * (movedY * k);
+        ex += gx; ey += gy;
+        tx += gx; ty += gy;
+      }
+      camera(ex, ey, ez, tx, ty, tz, cam.upX, cam.upY, cam.upZ);
     }
 
     // 滑鼠滾輪縮放：沿目前視線把鏡頭往環繞中心推進 / 拉遠。
@@ -1018,6 +1161,9 @@
       if (cameraFollowActive()) {
         if (!manualCamReady) initManualCamera();
         updateManualCamera();
+      } else if (observeMode) {
+        // 觀察模式：鏡頭脫離生物，由中鍵拖曳自由平移地圖
+        updateObserveCamera();
       } else {
         // 結束跟隨後重新取樣，下次跟隨時才不會跳回舊的視角
         manualCamReady = false;
@@ -1082,6 +1228,7 @@
       // 繪製生物
       creature.render();
       renderColony();          // 族群成員（主角之後畫，不會蓋住主角）
+      renderDeviceFly();       // 2026-12-25：搶裝置戰飛行中的頭上裝置（浮起→飄移→落下）
 
       // 水池水面（在生物之後繪製，讓沉入水中的部位透過水面若隱若現）
       drawPoolWater();
@@ -1392,6 +1539,48 @@
       const ms = getBuildingMasses();
       for (let i = 0; i < ms.length; i++) if (inBuildingMass(ms[i], x, y, pad)) return true;
       return false;
+    }
+
+    // 2026-12-27：(x, y) 陷入「大樓邊距帶」的深度（>0 ＝在帶內幾單位到外緣；≤0 ＝帶外）。
+    // 脫困用：每幀從候選位置中挑深度最小（離帶外最近）的一個走，帶再深也能一步步挪出去。
+    function buildingBandDepth(x, y) {
+      const ms = getBuildingMasses();
+      let best = 0;
+      for (let i = 0; i < ms.length; i++) {
+        const m = ms[i];
+        const dx = x - m.x, dy = y - m.y;
+        const c = Math.cos(m.yaw), s = Math.sin(m.yaw);
+        const lx = dx * c + dy * s, ly = -dx * s + dy * c;
+        const d = Math.min((m.hw + BUILDING_MARGIN) - Math.abs(lx),
+                           (m.hd + BUILDING_MARGIN) - Math.abs(ly));
+        if (d > best) best = d;
+      }
+      return best;
+    }
+
+    // 2026-12-27：(x, y) 對「最近的大樓牆面」的外法線（單位向量）；附近沒有大樓回 null。
+    // 用途：生物被擠進大樓 62 邊距帶後，沿這條法線一步步走出帶子（脫困用，逐幀位移非瞬移）。
+    // 最近牆面＝到兩個面「帶號距離」絕對值最小的那個面（體內＝負、牆外＝正）。
+    function buildingOutward(x, y) {
+      const ms = getBuildingMasses();
+      let best = null, bestAbs = Infinity;
+      for (let i = 0; i < ms.length; i++) {
+        const m = ms[i];
+        const dx = x - m.x, dy = y - m.y;
+        const c = Math.cos(m.yaw), s = Math.sin(m.yaw);
+        const lx = dx * c + dy * s, ly = -dx * s + dy * c;   // 世界 → 局部
+        const dX = Math.abs(lx) - m.hw;   // X 面：>0 牆外、<0 體內（離面深度）
+        const dY = Math.abs(ly) - m.hd;   // Y 面：同上
+        const aX = Math.abs(dX), aY = Math.abs(dY);
+        if (Math.min(aX, aY) < bestAbs) {
+          bestAbs = Math.min(aX, aY);
+          const faceX = aX <= aY;
+          const ux = faceX ? (lx >= 0 ? 1 : -1) : 0;   // 局部外法線
+          const uy = faceX ? 0 : (ly >= 0 ? 1 : -1);
+          best = { nx: ux * c - uy * s, ny: ux * s + uy * c };   // 局部 → 世界
+        }
+      }
+      return best;
     }
 
     /* 找出 (x, y) 面前「可爬的大樓外牆」。
@@ -3159,6 +3348,11 @@
         this.emotionTailWag = 0;     // 尾巴左右擺動角度（render 用）
         this.emotionTailLift = 0;    // 擺尾時尾巴抬起的高度（render 用）
         this.redDotPulse = 0;        // 頭頂紅點的閃爍亮度 0～1（render 用）
+        // 2026-12-24 競爭模式：頭上裝置與生存戰參賽標記
+        this.hasHeadDevice = true;     // 頭頂紅點＋天線裝置（生存戰冠軍可搶走轉移）
+        this.survivalNew = false;      // 生存戰新增的參賽者（排程由 updateSurvival 管）
+        this.survivalDefeated = false; // 生存戰中被打輸、原地 T 字定格
+        this.survivalSeek = false;     // 2026-12-25：贏家慶祝完 → 直接去找下一個還沒打輸、沒在打架的對手
 
         // 狀態機：
         // 'MANUAL' (手動控制模式：W/↑ 前進、A/← 左轉、D/→ 右轉、S/↓ 回頭)
@@ -3177,6 +3371,7 @@
         // 'TRANSITION_TO_GROUND' (頭部先彎下放平貼地，身體再以頸部貼地點為支點跟著放平，尾巴最後回到地面)
         // 'GLIDING' (選擇二：跳入半空中，前肢張開薄膜、後腳後收呈 T 字型緩慢滑翔)
         // 'GLIDE_LANDED' (滑翔觸地著陸，收攏四肢回到地面站立姿態)
+        // 'SURVIVAL_FROZEN' (競爭模式生存戰：被打輸的個體原地 T 字定格，不再移動)
         // 'POOL_SINKING' (整隻身體進水後，身體慢慢沉進水裡，頭抬到 30 度)
         // 'POOL_SWIMMING' (水平游向水池正中央)
         // 'POOL_SOAK' (停在水池正中央 5 秒，身體輕輕上下浮動)
@@ -3189,7 +3384,9 @@
       }
 
       get isGliding() {
-        return this.state === 'GLIDING' || this.state === 'GLIDE_LANDED';
+        // SURVIVAL_FROZEN 沿用滑翔的 T 字姿渲染（競爭模式打輸定格）
+        return this.state === 'GLIDING' || this.state === 'GLIDE_LANDED' ||
+               this.state === 'SURVIVAL_FROZEN';
       }
 
       getRandomWaitFrames() {
@@ -3815,20 +4012,48 @@
         for (let iter = 0; iter < 40; iter++) {
           let hit = null;
           for (let i = 0; i < ms.length; i++) {
-            if (inBuildingMass(ms[i], this.pos.x, this.pos.y, 4)) { hit = ms[i]; break; }
+            // 2026-12-27：偵測範圍從「牆內 4」放寬到整個 62 邊距帶 —— 滑翔落地若正好
+            // 落在帶內（舊寫法只推到牆外 6 單位＝帶內深度 56，壓測兩筆 STUCK 都是
+            // d=56.0），生物會站在帶裡：行走逐軸回退、情緒凍結時更是永久定格。
+            if (inBuildingMass(ms[i], this.pos.x, this.pos.y, BUILDING_MARGIN)) { hit = ms[i]; break; }
           }
           if (!hit) return;
           const dx = this.pos.x - hit.x, dy = this.pos.y - hit.y;
           const c = Math.cos(hit.yaw), s = Math.sin(hit.yaw);
           const lx = dx * c + dy * s, ly = -dx * s + dy * c;
-          const ox = (hit.hw + 6) - Math.abs(lx);   // 到局部 X 邊界的距離
-          const oy = (hit.hd + 6) - Math.abs(ly);   // 到局部 Y 邊界的距離
+          // 推到「邊距帶外再多 8 單位」（原本 +6 是牆外 6＝帶內深度 56）
+          const ox = (hit.hw + BUILDING_MARGIN + 8) - Math.abs(lx);   // 到局部 X 邊界的距離
+          const oy = (hit.hd + BUILDING_MARGIN + 8) - Math.abs(ly);   // 到局部 Y 邊界的距離
           let px = 0, py = 0;
           if (ox < oy) px = (lx >= 0 ? 1 : -1) * ox;
           else py = (ly >= 0 ? 1 : -1) * oy;
           this.pos.x += px * c - py * s;   // 局部 → 世界
           this.pos.y += px * s + py * c;
         }
+      }
+
+      // 2026-12-27：身體陷在大樓邊距帶內 → 朝最近牆面的外法線一步步挪出去。
+      // 兩個呼叫點：① CRAWLING handler 開頭（所有提前 return 之前）；
+      // ② 情緒凍結分支 —— 情緒期間 updateEmotion() 直接 return、狀態機完全不跑，
+      //    卡在帶內的生物 otherwise 要等整個情緒（最長 420 幀）結束才脫困（壓測 STUCK 根因）。
+      // 按鈕引導爬牆（climbApproachPending）故意朝牆走，不脫困。
+      escapeBuildingBand() {
+        if (this.climbApproachPending) return;
+        if (!hitBuilding(this.pos.x, this.pos.y, BUILDING_MARGIN)) return;
+        const d0 = buildingBandDepth(this.pos.x, this.pos.y);
+        if (d0 <= 0) return;
+        const o = buildingOutward(this.pos.x, this.pos.y);
+        if (!o) return;
+        const step = Math.max(this.speed, 1);
+        let ex = this.pos.x, ey = this.pos.y, ed = d0;
+        const tryStep = (sx, sy) => {
+          if (poolBlocksAt(sx, sy)) return;   // 別為了脫困踩進水池
+          const d = buildingBandDepth(sx, sy);
+          if (d < ed) { ed = d; ex = sx; ey = sy; }
+        };
+        tryStep(this.pos.x + o.nx * step, this.pos.y + o.ny * step);
+        tryStep(this.pos.x + o.nx * step * 3, this.pos.y + o.ny * step * 3);
+        this.pos.x = ex; this.pos.y = ey;
       }
 
       /* ---- 隱形空氣牆（真實模式）----
@@ -3896,6 +4121,8 @@
       updatePoolDecision() {
         // 互鬥進行中：不擲水池骰子（接近／分開的路上不能被「去游泳」拐走）
         if (this.inColonyDuel) return;
+        // 2026-12-27 求偶中：參與者（含觀戰的雌性）也不擲水池骰子
+        if (this.courtshipGroup) return;
         // 2026-12-19 使用者指定：泳池開放給所有個體 —— 主角在水裡時，
         // 其他個體一樣可以決定下水（原本這裡會因為「主角正在玩水」而放棄／轉向避開）。
         const d = this.poolDistance();
@@ -4543,6 +4770,14 @@
         syncActivePool(this);
         this.applyAirWall();
 
+        // 2026-12-24 競爭模式：生存戰打輸的個體原地 T 字定格（不移動；呼吸照舊）
+        if (this.state === 'SURVIVAL_FROZEN') {
+          this.speed = 0;
+          this.isMoving = false;
+          this.isTurning = false;
+          return;
+        }
+
         // 攻擊動作：即使漫遊被暫停也要把動作播完（由玩家按鈕觸發）
         if (this.state === 'ATTACK') {
           this.updateAttack();
@@ -4552,6 +4787,10 @@
         // 情緒動作：原地表現，期間暫停所有移動
         if (this.emotionName) {
           if (this.canEmote()) {
+            // 2026-12-27：情緒期間狀態機完全不跑（下面直接 return），若身體陷在大樓
+            // 邊距帶裡就沒人脫困 —— 最長要等整個情緒（180~420 幀）結束，壓測在 300 幀
+            // 判 STUCK。開演前先確保自己站在合法地面上（帶外，正常位置零成本跳過）。
+            this.escapeBuildingBand();
             this.updateEmotion();
             return;
           }
@@ -5157,6 +5396,12 @@
           this.speed = 0;
           this.isMoving = false;
           this.isTurning = false;
+          // 2026-12-25 互鬥中待命（等對手收招／對峙被收招時）：停頓倒數不歸零，
+          // 避免自動漫遊把參戰者帶離戰場（造成兩隻越打越遠、甩尾打空）
+          if (this.inColonyDuel) {
+            if (this.waitTimer < 60) this.waitTimer = 60;
+            return;
+          }
           this.waitTimer--;
           //（呼吸相位改由 advanceBreathe() 統一推進）
 
@@ -5167,6 +5412,15 @@
           /* ==============================================================
              原地平滑轉身階段：先旋轉對齊目標座標，轉動時四肢踏步掃動！
              ============================================================== */
+          if (this.inColonyDuel) {
+            // 互鬥中不讓殘留的轉身狀態把參戰者轉離對手；交給對峙轉向邏輯處理
+            this.state = 'WAITING';
+            this.waitTimer = 60;
+            this.speed = 0;
+            this.isMoving = false;
+            this.isTurning = false;
+            return;
+          }
           this.isMoving = true;
           this.isTurning = true;
 
@@ -5201,6 +5455,20 @@
           this.isMoving = true;
           this.isTurning = false;
           this.moveCurrentFrame++;
+
+          // 2026-12-27 脫困安全網：身體在大樓邊距帶內 → 先朝最近牆面的外法線挪出去。
+          // 必須放在下面所有提前 return 之前 —— 路徑到點（wdist<16）、互鬥等待、
+          // 繞池逾時等分支都會直接 return，卡在帶內的生物 otherwise 永遠走不到
+          // 下方的大樓逐軸回退（壓測實測：帶內 300 幀只挪了 12 單位）。
+          this.escapeBuildingBand();
+
+          // 2026-12-25 互鬥中且目前沒有路徑點（等對手／等出手／收招中）→ 原地待命，
+          // 不讓一般漫遊的前進邏輯把參戰者帶著走（主角 ATTACK 收招後也在這裡停住）
+          if (this.inColonyDuel && !this.walkTarget) {
+            this.speed = 0;
+            this.isMoving = false;
+            return;
+          }
 
           // 2026-12-16 按鈕引導：正在走向最近的大樓外牆，走進觸發距離就自動開始爬。
           // （只在玩家按按鈕時才會進入這個狀態，漫遊本身不會自動爬牆。）
@@ -5490,6 +5758,30 @@
             const keepY = !hitBuilding(preX, this.pos.y, BUILDING_MARGIN);
             if (keepX) this.pos.y = preY;
             else if (keepY) this.pos.x = preX;
+            else if (hitBuilding(preX, preY, BUILDING_MARGIN)) {
+              // 2026-12-27 修復（求偶尾疊卡死根因）：起點本來就在大樓邊距帶裡
+              //（被碰撞推力擠進去）。上面兩個候選軸也都還在帶內 → 舊寫法「兩個軸都回退」
+              // ＝每幀都擋、生物永遠釘死在帶裡（求偶走位全報 blocked、尾疊距離凍結）。
+              // 改成：從「原本的位移／逐軸／最近牆面外法線」候選中挑「離帶外最近」的一個走，
+              // 有改善就走 —— 帶很深時也是一步步朝外挪（逐幀小步、不是瞬移）。
+              const d0 = buildingBandDepth(preX, preY);
+              let ex = preX, ey = preY, ed = d0;
+              const tryEsc = (sx, sy) => {
+                if (rectHit(sx, sy, poolMargin)) return;   // 別為了脫困踩進水池
+                const d = buildingBandDepth(sx, sy);
+                if (d < ed) { ed = d; ex = sx; ey = sy; }
+              };
+              tryEsc(this.pos.x, this.pos.y);              // 原本要走的位移（若方向朝外就收）
+              tryEsc(this.pos.x, preY);                    // 逐軸
+              tryEsc(preX, this.pos.y);
+              const o = buildingOutward(preX, preY);
+              if (o) {
+                const stepLen = Math.max(this.speed, 1);
+                tryEsc(preX + o.nx * stepLen, preY + o.ny * stepLen);           // 外法線一步
+                tryEsc(preX + o.nx * stepLen * 3, preY + o.ny * stepLen * 3);   // 試遠一點（萬一步內是池緣）
+              }
+              this.pos.x = ex; this.pos.y = ey;
+            }
             else { this.pos.x = preX; this.pos.y = preY; }
           }
 
@@ -5666,6 +5958,9 @@
         fill(grayHead);
         box(28, 30, 16);
 
+        // 2026-12-25 依使用者需求：紅點＋兩根天線才是「頭上裝置」（可轉移）；
+        // 鯊魚鰭是生物本體造型，沒裝置的個體（帶子生下的寶寶／生存戰新增個體）照樣要畫。
+        if (this.hasHeadDevice !== false) {
         /* 頭頂穩定發紅光之超級小立方體（往前移，整組裝置都待在頭頂範圍內）
            受到威脅時會一閃一閃：亮度與尺寸從原亮度變亮，再回到原亮度 */
         const dotPulse = this.redDotPulse;   // 0 = 原亮度，1 = 最亮
@@ -5703,6 +5998,7 @@
         translate(9, 4, 11);
         box(1.0, 1.0, 6);
         pop();
+        }   // end hasHeadDevice（沒裝置的個體只少紅點與兩根天線，鯊魚鰭照畫）
 
         /* 紅點裝置後方：鯊魚鰭造型天線
            只用一個幾何塊：三角柱薄片（p5 的 cylinder 以 4 段畫出三角形截面），
@@ -5759,6 +6055,8 @@
         rotateY(this.tailPitch);
         // 甩尾時抬離地面，避免整條尾巴穿過軀幹
         translate(0, 0, this.attackTailLift + this.emotionTailLift);
+        // 2026-12-25 使用者澄清：尾巴永遠維持正常長度（不伸長），
+        // 近距離由互鬥時雙方踏近（FIGHT_SWING_DIST）負責，讓甩尾真的掃到對手。
         translate(-36, 0, 0);
         fill(grayTail);
         box(72, 12, 10);
@@ -6435,8 +6733,8 @@
     // 雌雄切換：雄性 = 目前外觀；雌性 = 背上多一個小口袋 + 尾端三個長方形縮小成 2/3
     /* ==============================================================
        2026-12-19 族群系統（使用者指定）
-       - 按「族群系統」在地圖隨機位置生成 20~30 隻同種生物
-       - 雌雄比例 1:1（奇數時雄性多一隻）；雌性中「帶孩子」的比例每次隨機
+       - 按「族群系統」在地圖隨機位置生成 50~60 隻同種生物（2026-12-25 上調）
+       - 雌雄比例 1:1（奇數時雄性多一隻）；雌性中「帶孩子」的比例每次隨機（帶子雌性 ≥ 3）
        - 成員各自自由漫遊，並隨機排程：爬牆（頂端滑翔／頂端下爬）、游泳、開心
        - 攻擊／受到威脅的行為留待後續補上
        設計要點：
@@ -6465,11 +6763,12 @@
       updateColonyButton();
     }
 
-    // 生成族群：隻數 20~30 隨機、雌雄 1:1、雌性帶子比例隨機、位置避開大樓／水池／彼此
+    // 生成族群：隻數 50~60 隨機（2026-12-25 由 20~30 上調）、雌雄 1:1、雌性帶子比例隨機但保底 ≥ 3、
+    // 位置避開大樓／水池／彼此
     function spawnColony() {
       despawnColony();
 
-      const n = int(random(COLONY_MIN, COLONY_MAX + 1));   // 20 ~ 30 隻
+      const n = int(random(COLONY_MIN, COLONY_MAX + 1));   // 50 ~ 60 隻
       // 雌雄 1:1（奇數時雄性多一隻），再把順序打亂，避免同性別聚在同一區
       const genders = [];
       for (let i = 0; i < n; i++) genders.push(i % 2 ? 'female' : 'male');
@@ -6484,7 +6783,10 @@
         const j = int(random(i + 1));
         const t = femaleIdx[i]; femaleIdx[i] = femaleIdx[j]; femaleIdx[j] = t;
       }
-      const babyCount = int(Math.round(femaleIdx.length * random()));
+      // 2026-12-25 使用者需求：帶子雌性保底 ≥ 3 隻（族群 50~60 隻時雌性 25~30 隻，
+      // 下限 3 必然裝得下，仍不會超過雌性總數）
+      const babyCount = Math.min(femaleIdx.length,
+        Math.max(3, Math.round(femaleIdx.length * random())));
       const babySet = {};
       for (let i = 0; i < babyCount; i++) babySet[femaleIdx[i]] = true;
 
@@ -6536,6 +6838,11 @@
 
     function despawnColony() {
       endColonyFight();   // 打鬥中就收尾（解除對峙、主角也一起復原）
+      // 2026-12-24 競爭模式：族群被清空＝生存戰直接作廢（按鈕一起復原）
+      // 2026-12-25：改成 abortSurvival（一併解除飛行中的裝置與所有並行場次雙方的鎖定）
+      if (survival) abortSurvival();
+      // 2026-12-27 求偶：族群被清空＝求偶直接作廢（按鈕一起復原）
+      if (courtship) abortCourtship();
       colony.length = 0;
       colonyEnabled = false;
       colonyMales = 0; colonyFemales = 0; colonyBabies = 0;
@@ -6638,8 +6945,13 @@
       return true;
     }
 
+    // 2026-12-25：參加中的互鬥（一般全域單場＋生存戰多場並行都算）
     function inThisDuel(c) {
-      return !!colonyFight && (colonyFight.a === c || colonyFight.b === c);
+      if (colonyFight && (colonyFight.a === c || colonyFight.b === c)) return true;
+      if (survival && survival.fights) {
+        for (const F of survival.fights) if (F.a === c || F.b === c) return true;
+      }
+      return false;
     }
 
     // 隨機挑一對同性別、都有空的成員：先在「走得到」的距離內隨機抽一對，
@@ -6691,39 +7003,74 @@
       return d;
     }
 
-    // 開打：initiator = 'schedule'（族群排程）或 'hero'（主角主動攻擊）
-    function beginColonyFight(a, b, initiator) {
-      if (!a || !b || a === b || colonyFight) return false;
+    // 開打：initiator = 'schedule'（族群排程）／'hero'（主角主動攻擊）／'survival'（生存）
+    //       ／'courtship'（求偶）
+    // opts：{ survival: 生存互鬥, steal: 搶裝置戰, champ: 冠軍（＝a）,
+    //         courtship: 求偶互鬥, group: 求偶的那一組 G}
+    // 2026-12-25：拆出 makeColonyFight（只建構＋鎖定，不碰全域 colonyFight），
+    // 讓生存戰可以同時進行多場（S.fights）；一般互鬥仍用單一全域 colonyFight。
+    function makeColonyFight(a, b, initiator, opts) {
+      if (!a || !b || a === b) return null;
+      if (a.inColonyDuel || b.inColonyDuel) return null;
       if (a !== creature && b !== creature) {
-        if (a.colonyGender !== b.colonyGender) return false;   // 族群之間只打同性別
-        if (!fightEligible(a) || !fightEligible(b)) return false;
+        if (a.colonyGender !== b.colonyGender) return null;   // 族群之間只打同性別
+        if (!fightEligible(a) || !fightEligible(b)) return null;
       }
       const d = Math.hypot(a.pos.x - b.pos.x, a.pos.y - b.pos.y);
-      colonyFight = {
+      const need = int(random(FIGHT_ATTACKS_MIN, FIGHT_ATTACKS_MAX + 1));   // 雙方互攻同一次數（同時出手、同時收招）
+      const F = {
         a: a, b: b, initiator: initiator || 'schedule',
-        phase: d <= FIGHT_APPROACH_DIST ? 'THREAT' : 'APPROACH',
+        survival: !!(opts && opts.survival),
+        steal: !!(opts && opts.steal),
+        courtship: !!(opts && opts.courtship),
+        G: (opts && opts.group) || null,
+        champ: (opts && opts.champ) || null,
+        phase: d <= FIGHT_CLOSE_DIST + 10 ? 'THREAT' : 'APPROACH',
         phaseT: 0, totalT: 0,
+        stanceT: 0, shift: null,   // 對峙階段走位計時；打架區被卡住時的橫移目標
         threatLen: int(random(FIGHT_THREAT_MIN, FIGHT_THREAT_MAX + 1)),
-        needA: int(random(FIGHT_ATTACKS_MIN, FIGHT_ATTACKS_MAX + 1)),
-        needB: int(random(FIGHT_ATTACKS_MIN, FIGHT_ATTACKS_MAX + 1)),
-        nA: 0, nB: 0
+        needA: need,
+        needB: need,
+        nA: 0, nB: 0,
+        fly: null
       };
       a.inColonyDuel = true;
       b.inColonyDuel = true;
       // 先把狀態清乾淨：停掉正在做的情緒與路徑（不動 pos —— 生物不瞬移）
+      // 2026-12-25：若參戰者在陸上正準備去水池（poolMode=BATHE/AVOID）也一併取消，
+      // 否則 canEmote() 會被 poolMode 擋住、永遠進不了「受到威脅」對峙。
+      // 真正泡在水池狀態（POOL_*）的個體保留原流程，不動它的水池欄位。
+      const inPoolState = (c) => c.state === 'POOL_SINKING' || c.state === 'POOL_SWIMMING' ||
+        c.state === 'POOL_SOAK' || c.state === 'POOL_RISING' || c.state === 'POOL_CLIMBING_OUT';
       for (const c of [a, b]) {
         c.walkTarget = null;
         c.walkQueue = [];
+        if (!inPoolState(c)) {
+          c.poolMode = null;
+          c.poolDecided = false;
+          c.poolSinkInPlace = false;
+          c.bathSlot = null;
+          c.walkStallFor = null;
+          c.walkStallFrames = 0;
+        }
         if (c.emotionName && c.emotionName !== 'THREATENED') c.stopEmotion();
         if (c !== creature) c.colonyActTimer = 60000;   // 鎖住排程（updateColony 也會跳過參戰者）
       }
-      if (colonyFight.phase === 'THREAT') duelApplyThreat();
+      if (F.phase === 'THREAT' && !duelLaneBlocker(F)) duelApplyThreat(F);
+      return F;
+    }
+
+    // 一般互鬥（全域單場）
+    function beginColonyFight(a, b, initiator, opts) {
+      if (colonyFight) return false;
+      const F = makeColonyFight(a, b, initiator, opts);
+      if (!F) return false;
+      colonyFight = F;
       return true;
     }
 
     // 對峙：兩隻都要維持「受到威脅」（主角可能還在收攻擊動作，會逐幀重試到能發動）
-    function duelApplyThreat() {
-      const F = colonyFight;
+    function duelApplyThreat(F) {
       if (!F) return;
       for (const c of [F.a, F.b]) {
         if (c.emotionName !== 'THREATENED') c.startEmotion('THREATENED');
@@ -6731,31 +7078,269 @@
     }
 
     // 朝對手走（只在沒有路徑點時設定一次，到了或被卡住會自然重設）
+    // 2026-12-25：停靠距離由 FIGHT_APPROACH_DIST*0.7(224) 縮到 FIGHT_CLOSE_DIST(156)，
+    // 讓兩隻靠近到甩尾真的能打到對手（膠囊碰撞的最小中心距就是 156）
     function duelSteer(p, opp) {
-      if (p.walkTarget) return;
+      if (p.state === 'ATTACK') return;          // 主角還在收上一擊的甩尾：不打断攻击动作
+      if (p.emotionName === 'THREATENED') return; // 受到威脅（原地對峙）中不代走
       if (p === creature && manualMode) return;   // 手動模式的主角由玩家操控，不代走
       const dx = opp.pos.x - p.pos.x, dy = opp.pos.y - p.pos.y;
       const d = Math.hypot(dx, dy) || 1;
-      const stop = Math.max(0, d - FIGHT_APPROACH_DIST * 0.7);
-      const tx = p.pos.x + dx / d * stop;
-      const ty = p.pos.y + dy / d * stop;
+      // 直接往對手中心走：兩隻貼到膠囊最小中心距（156）自然被碰撞擋住，
+      // 不會像「走到對手前 156」那樣因走路到點門檻（16）而停在約 172 的空隙。
+      if (d <= FIGHT_CLOSE_DIST + 2) {
+        if (p.walkTarget) {
+          p.walkTarget = null;
+          p.walkQueue = [];
+          if (p.poolMode === 'AVOID') p.poolMode = null;
+          if (p.state === 'CRAWLING') {
+            p.state = 'WAITING';
+            p.waitTimer = 60;
+            p.isMoving = false;
+            p.speed = 0;
+          }
+        }
+        return;
+      }
+      // 直接往對手中心走：碰到大樓／水池／不可動生物時由 duelWalkToward 自己繞開
+      duelWalkToward(p, opp.pos.x, opp.pos.y, colonyFight);
+    }
+
+    // 2026-12-25 使用者澄清：不要尾巴伸長，改成甩尾時雙方「踏近」縮短距離。
+    // 兩隻都進入 ATTACK 後，每幀各自朝對手中心連續踏近（最多 FIGHT_LUNGE_STEP、逐幀平移非瞬移），
+    // 到 FIGHT_SWING_DIST 就停；身體側身後膠囊碰撞允許靠近到 60，正常長度 72 的尾巴才真的掃得到對手。
+    function duelCloseIn(F) {
+      if (!F) return;
+      const a = F.a, b = F.b;
+      if (a.state !== 'ATTACK' || b.state !== 'ATTACK') return;
+      const dx = b.pos.x - a.pos.x, dy = b.pos.y - a.pos.y;
+      const d = Math.hypot(dx, dy);
+      if (d <= FIGHT_SWING_DIST + 0.01) return;
+      const step = Math.min(FIGHT_LUNGE_STEP, (d - FIGHT_SWING_DIST) / 2);
+      if (step <= 0) return;
+      const ux = dx / d, uy = dy / d;
+      const aX = constrain(a.pos.x + ux * step, ROAM_MIN_X + 60, AIR_WALL_X - 60);
+      const aY = constrain(a.pos.y + uy * step, -(ROAM_HALF_Y - 60), ROAM_HALF_Y - 60);
+      if (!collideBlocked(a, aX, aY)) { a.pos.x = aX; a.pos.y = aY; }
+      const bX = constrain(b.pos.x - ux * step, ROAM_MIN_X + 60, AIR_WALL_X - 60);
+      const bY = constrain(b.pos.y - uy * step, -(ROAM_HALF_Y - 60), ROAM_HALF_Y - 60);
+      if (!collideBlocked(b, bX, bY)) { b.pos.x = bX; b.pos.y = bY; }
+    }
+
+    // 2026-12-26：這個位置「踏得到甩尾打得到的距離嗎」—— 兩隻側身後直直朝對手踏近，
+    // 被大樓／水池擋住就停；能踏到 FIGHT_SWING_DIST+20 以內＝甩尾不會空揮。
+    // 用途：對峙中先模擬一次，發現踏不近就先一起換到乾淨的位置再開打
+    //（不然轉 90 度後一樣頂在地形角上，minD 停在 120+、每一下都空揮）。
+    function duelCloseReachableAt(a, b, ax, ay, bx, by) {
+      for (let i = 0; i < 14; i++) {
+        const dx = bx - ax, dy = by - ay;
+        const d = Math.hypot(dx, dy);
+        if (d <= FIGHT_SWING_DIST + 20) return true;
+        if (d < 1e-6) return true;
+        const ux = dx / d, uy = dy / d;
+        const s = Math.min(FIGHT_LUNGE_STEP, (d - FIGHT_SWING_DIST) / 2);
+        let moved = false;
+        if (!collideBlocked(a, ax + ux * s, ay + uy * s)) { ax += ux * s; ay += uy * s; moved = true; }
+        if (!collideBlocked(b, bx - ux * s, by - uy * s)) { bx -= ux * s; by -= uy * s; moved = true; }
+        if (!moved) break;
+      }
+      return false;
+    }
+    function duelCloseReachable(F) {
+      if (!F || !F.a || !F.b) return true;
+      return duelCloseReachableAt(F.a, F.b, F.a.pos.x, F.a.pos.y, F.b.pos.x, F.b.pos.y);
+    }
+
+    // ---- 2026-12-25：打架區淨空／兩隻一起換位置 ----
+    // 為什麼需要：打架時兩隻要從 156 踏近到 64 才甩得到；若第三隻（定格者、頭碰頭錨點、
+    // 待命的參賽者、慶祝中的贏家…）站在兩隻之間，碰撞解算會把兩隻頂回去（不可動的更會完全擋死），
+    // 距離就停在 120~190、每一下甩尾都空揮。→ 開打前先檢查，被卡住就一起走到旁邊乾淨的位置。
+
+    // 點到線段的最近距離
+    function distPointSegment(px, py, ax, ay, bx, by) {
+      const dx = bx - ax, dy = by - ay;
+      const L2 = dx * dx + dy * dy;
+      let t = L2 > 1e-9 ? ((px - ax) * dx + (py - ay) * dy) / L2 : 0;
+      t = constrain(t, 0, 1);
+      return Math.hypot(px - (ax + dx * t), py - (ay + dy * t));
+    }
+
+    // 回傳「卡住打架區」最嚴重的第三隻；沒有＝null。
+    function duelLaneBlocker(F) {
+      const a = F.a, b = F.b;
+      const touchGap = 2 * COLLIDE_R + 8;   // 已貼到其中一隻（膠囊快碰到）
+      let best = null, bestD = FIGHT_ZONE_R;
+      for (const c of colony) {
+        if (!c || c === a || c === b) continue;
+        // 2026-12-27 求偶：觀戰的雌性不算「卡住打架區」（她本來就站在兩隻連線外 180+，
+        // 但膠囊距離在踏近到 64 時會逼近門檻，別讓她把兩隻趕去換位置）
+        if (F.courtship && F.G && c === F.G.f) continue;
+        if (!collideReady(c)) continue;     // 不在碰撞平面（飛翔／爬牆／騰空）不會擋
+        const dSeg = distPointSegment(c.pos.x, c.pos.y, a.pos.x, a.pos.y, b.pos.x, b.pos.y);
+        const gap = Math.min(creatureCapsuleGap(c, a).d, creatureCapsuleGap(c, b).d);
+        const eff = gap < touchGap ? Math.min(dSeg, FIGHT_ZONE_R - 1) : dSeg;
+        if (eff < bestD) { bestD = eff; best = c; }
+      }
+      if (creature && creature !== a && creature !== b && collideReady(creature)) {
+        const c = creature;
+        const dSeg = distPointSegment(c.pos.x, c.pos.y, a.pos.x, a.pos.y, b.pos.x, b.pos.y);
+        const gap = Math.min(creatureCapsuleGap(c, a).d, creatureCapsuleGap(c, b).d);
+        const eff = gap < touchGap ? Math.min(dSeg, FIGHT_ZONE_R - 1) : dSeg;
+        if (eff < bestD) { bestD = eff; best = c; }
+      }
+      return best;
+    }
+
+    // 互鬥走位用：直線路段是否撞到大樓／水池（只用來挑換位置落點、避免走進死路）
+    function duelWalkSegmentBlocked(x1, y1, x2, y2) {
+      const dx = x2 - x1, dy = y2 - y1;
+      const len = Math.hypot(dx, dy) || 1;
+      const steps = Math.max(2, Math.ceil(len / 40));
+      for (let i = 1; i <= steps; i++) {
+        const t = i / steps;
+        const x = x1 + dx * t, y = y1 + dy * t;
+        if (hitBuilding(x, y, BUILDING_MARGIN)) return true;
+        if (!pointOnBridge(x, y)) {
+          for (const p of POOLS) {
+            if (Math.abs(x - p.x) < p.w / 2 + 34 && Math.abs(y - p.y) < p.h / 2 + 34) return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    // 互鬥走位：朝 (tx,ty) 走（不瞬移）。
+    // ・沿水池邊的 AVOID 繞路中不覆寫 walkTarget，讓既有繞路走完（否則會頂在池緣 forever）。
+    // ・直線上有不可動生物（定格者／頭碰頭錨點）擋著時，先走到它側面的路徑點再繼續。
+    function duelWalkToward(p, tx, ty, F) {
+      if (!p || p.state === 'ATTACK') return;
+      if (p.emotionName === 'THREATENED') return;
+      if (p === creature && manualMode) return;
+      if (p.poolMode === 'AVOID' && p.walkTarget) return;   // 正在沿池邊繞路：讓它走完
+      const gx = constrain(tx, ROAM_MIN_X + 60, AIR_WALL_X - 60);
+      const gy = constrain(ty, -(ROAM_HALF_Y - 60), ROAM_HALF_Y - 60);
+      let dx = gx - p.pos.x, dy = gy - p.pos.y;
+      let dist = Math.hypot(dx, dy);
+      if (dist < 2) { p.walkTarget = null; return; }
+      let sx = gx, sy = gy;
+
+      // 不可動生物擋路 → 側面繞行（記住正在繞哪一隻與哪一側，免得在障礙前左右搖擺）
+      const lock = (p._duelLock || 0);
+      if (lock > 0) {
+        p._duelLock = lock - 1;
+      } else {
+        const ux = dx / dist, uy = dy / dist;
+        const look = Math.min(dist, 300);
+        let obs = null, obsLat = 0, obsT = Infinity;
+        const scanOne = (c) => {
+          if (!c || c === p || !collideReady(c)) return;
+          if (c.state !== 'SURVIVAL_FROZEN' && !c.stealAnchor) return;
+          const cx = c.pos.x - p.pos.x, cy = c.pos.y - p.pos.y;
+          const along = cx * ux + cy * uy;
+          if (along < -30 || along > look + 40) return;
+          const lat = -cx * uy + cy * ux;
+          if (Math.abs(lat) > 105) return;          // 沒有正對著擋路
+          if (along < obsT) { obsT = along; obs = c; obsLat = lat; }
+        };
+        for (const c of colony) scanOne(c);
+        scanOne(creature);
+        if (obs) {
+          if (p._duelObs !== obs) {
+            p._duelObs = obs;
+            p._duelSide = (obsLat >= 0 ? 1 : -1);
+          }
+          // 繞行路徑點：障礙物中心往「障礙→目標」方向的側面偏移 150
+          const gdx0 = gx - obs.pos.x, gdy0 = gy - obs.pos.y;
+          const gl = Math.hypot(gdx0, gdy0) || 1;
+          const gdx = gdx0 / gl, gdy = gdy0 / gl;
+          let ok = false;
+          for (let k = 0; k < 2 && !ok; k++) {
+            const side = p._duelSide;
+            const wx = obs.pos.x + (-gdy) * side * 150;
+            const wy = obs.pos.y + (gdx) * side * 150;
+            if (wx > ROAM_MIN_X + 60 && wx < AIR_WALL_X - 60 && Math.abs(wy) < ROAM_HALF_Y - 60 &&
+                !hitBuilding(wx, wy, BUILDING_MARGIN) && !poolBlocksAt(wx, wy)) {
+              sx = wx; sy = wy; ok = true;
+              if (Math.hypot(p.pos.x - sx, p.pos.y - sy) <= 22) {
+                p._duelLock = 80;    // 已到側面路徑點 → 先直走目標 80 幀，不再重新判定
+                p._duelObs = null;
+                sx = gx; sy = gy;
+              }
+            } else {
+              p._duelSide = -side;
+            }
+          }
+        } else {
+          p._duelObs = null;
+        }
+      }
+
       p.state = 'CRAWLING';
       p.speed = 0;
       p.isMoving = true;
       p.isTurning = false;
       p.moveCurrentFrame = 0;
       p.moveTotalFrames = 800;
-      p.walkTarget = {
-        x: constrain(tx, ROAM_MIN_X + 60, AIR_WALL_X - 60),
-        y: constrain(ty, -(ROAM_HALF_Y - 60), ROAM_HALF_Y - 60)
-      };
+      p.walkQueue = [];
+      const wt = p.walkTarget;
+      if (!wt || Math.hypot(wt.x - sx, wt.y - sy) > 6) p.walkTarget = { x: sx, y: sy };
       p.currentModeName = '走向對手，準備打架 😾';
     }
 
+    // 找一個「兩隻一起橫移」的乾淨落點：左右兩側各試一次，取新連線離第三隻最遠的一側
+    function duelBeginRelocate(F) {
+      const a = F.a, b = F.b;
+      const dx = b.pos.x - a.pos.x, dy = b.pos.y - a.pos.y;
+      const d = Math.hypot(dx, dy);
+      if (d < 1) return false;
+      const px = -dy / d, py = dx / d;   // 兩隻連線的左法線
+      const S = FIGHT_RELOCATE_STEP;
+      let best = null, bestScore = -Infinity;
+      for (const side of [1, -1]) {
+        const ax = constrain(a.pos.x + px * S * side, ROAM_MIN_X + 60, AIR_WALL_X - 60);
+        const ay = constrain(a.pos.y + py * S * side, -(ROAM_HALF_Y - 60), ROAM_HALF_Y - 60);
+        const bx = constrain(b.pos.x + px * S * side, ROAM_MIN_X + 60, AIR_WALL_X - 60);
+        const by = constrain(b.pos.y + py * S * side, -(ROAM_HALF_Y - 60), ROAM_HALF_Y - 60);
+        if (collideBlocked(a, ax, ay) || collideBlocked(b, bx, by)) continue;
+        if (duelWalkSegmentBlocked(a.pos.x, a.pos.y, ax, ay) ||
+            duelWalkSegmentBlocked(b.pos.x, b.pos.y, bx, by)) continue;
+        // 新打架區（連線 ax-bx）離所有第三隻越遠越好；且要「踏得近」才不會又空揮
+        let minGap = Infinity;
+        for (const c of colony) {
+          if (!c || c === a || c === b || !collideReady(c)) continue;
+          const dd = distPointSegment(c.pos.x, c.pos.y, ax, ay, bx, by);
+          if (dd < minGap) minGap = dd;
+        }
+        if (creature && creature !== a && creature !== b && collideReady(creature)) {
+          const dd = distPointSegment(creature.pos.x, creature.pos.y, ax, ay, bx, by);
+          if (dd < minGap) minGap = dd;
+        }
+        // 2026-12-26：優先選「兩隻真的踏得到 84 以內」的落點（不然換了位置還是空揮）
+        const score = (duelCloseReachableAt(a, b, ax, ay, bx, by) ? 1e6 : 0) + minGap;
+        if (score > bestScore) { bestScore = score; best = { ax: ax, ay: ay, bx: bx, by: by, t: 0 }; }
+      }
+      if (!best) return false;
+      F.shift = best;
+      return true;
+    }
+
+    // 橫移一步：兩隻各自走向自己的新位置（用走的，不瞬移）。
+    // 回傳 true＝這幀正在橫移中；false＝還沒開始／已到位／逾時（交還一般走近）。
+    function duelRelocateStep(F) {
+      if (!F.shift && !duelBeginRelocate(F)) return false;
+      const sh = F.shift, a = F.a, b = F.b;
+      if (++sh.t > FIGHT_RELOCATE_TIMEOUT) { F.shift = null; return false; }
+      const aDone = Math.hypot(a.pos.x - sh.ax, a.pos.y - sh.ay) <= 18 || a.state === 'ATTACK';
+      const bDone = Math.hypot(b.pos.x - sh.bx, b.pos.y - sh.by) <= 18 || b.state === 'ATTACK';
+      if (aDone && bDone) { F.shift = null; return false; }
+      if (!aDone) duelWalkToward(a, sh.ax, sh.ay, F);
+      if (!bDone) duelWalkToward(b, sh.bx, sh.by, F);
+      return true;
+    }
+
     // 揮出一次攻擊（朝對手的方向甩尾）；成功發動才計次
-    function duelStrike(p, opp) {
-      if (p.state === 'ATTACK') return;
-      const F = colonyFight;
+    function duelStrike(F, p, opp) {
+      if (!F || p.state === 'ATTACK') return;
       const mine = (F.a === p) ? 'nA' : 'nB';
       const need = (F.a === p) ? F.needA : F.needB;
       if (F[mine] >= need) {
@@ -6769,12 +7354,14 @@
       let diff = ang - p.heading;
       while (diff > PI) diff -= TWO_PI;
       while (diff < -PI) diff += TWO_PI;
+      p.walkTarget = null;
+      p.walkQueue = [];
       if (p.startAttack(diff >= 0 ? 1 : -1)) F[mine]++;
     }
 
     // 打完分開：各自背對對手走一段（不瞬移，用走的）
-    function duelSeparate() {
-      const F = colonyFight;
+    function duelSeparate(F) {
+      if (!F) return;
       F.phase = 'SEPARATE';
       F.phaseT = 0;
       for (const pair of [[F.a, F.b], [F.b, F.a]]) {
@@ -6796,15 +7383,15 @@
       }
     }
 
-    // 收工：解除對峙、還原排程、排下一次打鬥
-    function endColonyFight() {
-      const F = colonyFight;
+    // 解除雙方互鬥鎖定（一般互鬥收尾與生存戰各場共用）
+    function releaseDuelParticipants(F) {
       if (!F) return;
       for (const c of [F.a, F.b]) {
         if (!c) continue;
         c.inColonyDuel = false;
         c.walkTarget = null;
         c.walkQueue = [];
+        c.stealAnchor = false;
         if (c.emotionName) c.stopEmotion();
         if (c !== creature) {
           c.colonyActTimer = int(random(300, 900));
@@ -6816,12 +7403,22 @@
           c.isTurning = false;
         }
       }
+    }
+
+    // 收工：解除對峙、還原排程、排下一次打鬥（一般互鬥全域單場）
+    function endColonyFight() {
+      const F = colonyFight;
+      if (!F) return;
+      releaseDuelParticipants(F);
       colonyFight = null;
       colonyFightTimer = int(random(FIGHT_MIN_GAP, FIGHT_MAX_GAP + 1));
     }
 
     // 每幀推進打鬥（排程倒數 ＋ 進行中的流程）
     function updateColonyFight() {
+      // 2026-12-27 競爭模式第二分支「求偶」進行中：一般互鬥完全停擺
+      //（含主角甩尾觸發的互鬥）；求偶的互鬥由 updateCourtship 自己推進。
+      if (courtship) return;
       if (colonyFight && (!colonyEnabled || !colony.length ||
           (colonyFight.a !== creature && colony.indexOf(colonyFight.a) < 0) ||
           (colonyFight.b !== creature && colony.indexOf(colonyFight.b) < 0))) {
@@ -6830,6 +7427,9 @@
       }
       if (!colonyFight) {
         if (!colonyEnabled || !colony.length) return;
+        // 2026-12-24 競爭模式（生存）進行中：一般互鬥停擺（含主角甩尾觸發），
+        // 參戰配對由 updateSurvival() 安排。
+        if (survival) return;
         // 2026-12-19 修正①：主角的攻擊只要尾巴真的掃到（同性別、可出戰）的成員，
         // 兩隻立刻進入對峙（該成員先威脅，主角收完招一起威脅）→ 之後互攻 5~10 次。
         // 判定放在動作進行中每幀重試：甩尾掃到的那一幀（甩尾相位 > 0.35）才會成立。
@@ -6854,25 +7454,86 @@
       F.totalT++;
       if (F.totalT > FIGHT_TOTAL_TIMEOUT) { endColonyFight(); return; }
 
+      if (stepDuelCombat(F, null)) return;
+
+      if (F.phase === 'SEPARATE') {
+        const aGone = !a.walkTarget, bGone = !b.walkTarget;
+        if ((aGone && bGone) || ++F.phaseT > FIGHT_SEPARATE_TIMEOUT) endColonyFight();
+        return;
+      }
+    }
+
+    // 共用戰鬥階段（APPROACH → THREAT → ATTACK）：一般互鬥與生存戰（多場並行）同一套。
+    // 逾時與打完的後續依 F.steal / F.survival 分流；回傳 true 表示這幀已處理。
+    function stepDuelCombat(F, S) {
+      const a = F.a, b = F.b;
       if (F.phase === 'APPROACH') {
         const d = Math.hypot(a.pos.x - b.pos.x, a.pos.y - b.pos.y);
-        if (d <= FIGHT_APPROACH_DIST) {
+        if (d <= FIGHT_CLOSE_DIST + 10) {
           F.phase = 'THREAT';
           F.phaseT = 0;
           a.walkTarget = null; b.walkTarget = null;
-          duelApplyThreat();
-        } else if (++F.phaseT > FIGHT_APPROACH_TIMEOUT) {
-          endColonyFight();   // 走不到（被大樓擋死之類）→ 放棄這場
+          duelApplyThreat(F);
+        } else if (++F.phaseT > (F.steal ? STEAL_APPROACH_TIMEOUT : FIGHT_APPROACH_TIMEOUT)) {
+          // 2026-12-24 競爭模式：搶裝置戰走不到也繼續（改為原地對峙開打，頭碰頭階段再走近）；
+          // 生存互鬥走不到就直接判勝負，流程一定要前進；一般互鬥照舊放棄。
+          if (F.steal) {
+            F.phase = 'THREAT';
+            F.phaseT = 0;
+            a.walkTarget = null; b.walkTarget = null;
+            // 走不到而逾時（距離仍 > 156+10）：不要從遠處就套「受到威脅」假裝對峙，
+            // 交給下一幀 THREAT 的遠距分支（無情緒）實際走近後才對峙。
+          } else if (F.survival) {
+            survivalFightResult(F, S || survival);
+          } else if (F.courtship) {
+            courtshipFightResult(F);   // 求偶互鬥走不到 → 一樣判勝負，流程一定要前進
+          } else {
+            endColonyFight();   // 走不到（被大樓擋死之類）→ 放棄這場
+          }
         } else {
           duelSteer(a, b);
           duelSteer(b, a);
         }
-        return;
+        return true;
       }
 
       if (F.phase === 'THREAT') {
+        const dT = Math.hypot(a.pos.x - b.pos.x, a.pos.y - b.pos.y);
+        // 2026-12-25：對峙中距離被推到太遠（> 門檻 +10）或被第三隻卡進打架區 →
+        // 先收起威脅動作走近／一起換到乾淨位置，到了才真的對峙（phaseT 不累積，stanceT 負責逾時）。
+        const blockerT = dT <= FIGHT_CLOSE_DIST + 10 ? duelLaneBlocker(F) : null;
+        if (dT > FIGHT_CLOSE_DIST + 10 || blockerT) {
+          for (const c of [a, b]) { if (c.emotionName) c.stopEmotion(); }
+          // 有第三隻卡住打架區 → 兩隻一起走到旁邊乾淨的位置；不能換位（沒位子／兩隻都在攻擊）才各自走近
+          const shifting = blockerT ? duelRelocateStep(F) : false;
+          if (!shifting) {
+            duelSteer(a, b);
+            duelSteer(b, a);
+          }
+          F.phaseT = 0;
+          // 卡住走不近（障礙物／被推開）也要有逾時：不能無限停在 THREAT。
+          if (++F.stanceT > STEAL_APPROACH_TIMEOUT) {
+            F.stanceT = 0;
+            F.shift = null;
+            if (F.steal) duelBeginHeadToHead(F);
+            else if (F.survival) survivalFightResult(F, S || survival);
+            else if (F.courtship) courtshipFightResult(F);
+            else endColonyFight();
+          }
+          return true;
+        }
+        F.stanceT = 0;
+        // 2026-12-26：這個位置「踏不近」（兩隻隔著大樓／水池角，轉 90 度後一樣頂住）→
+        // 先一起走到旁邊乾淨的位置再開打；換不了／走夠久了就照常開打（有安全網兜底，不會卡死）。
+        if (!duelCloseReachable(F) && (F.closeRelocF || 0) < 900 && duelRelocateStep(F)) {
+          F.closeRelocF = (F.closeRelocF || 0) + 1;
+          F.phaseT = 0;
+          for (const c of [a, b]) { if (c.emotionName) c.stopEmotion(); }
+          return true;
+        }
+        F.shift = null;
         // 兩隻維持「受到威脅」；主角可能正在收上一擊的動作，逐幀重試到能發動
-        duelApplyThreat();
+        duelApplyThreat(F);
         // 2026-12-19 修正①：被打斷／對峙開始時「很快地轉向面對」發起攻擊的那一方
         for (const pair of [[a, b], [b, a]]) {
           const p = pair[0], opp = pair[1];
@@ -6887,24 +7548,212 @@
           F.phaseT = 0;
           a.walkTarget = null; b.walkTarget = null;
         }
-        return;
+        return true;
       }
 
       if (F.phase === 'ATTACK') {
-        duelStrike(a, b);
-        duelStrike(b, a);
+        const dAtk = Math.hypot(a.pos.x - b.pos.x, a.pos.y - b.pos.y);
+        const aBusy0 = a.state === 'ATTACK', bBusy0 = b.state === 'ATTACK';
+        // 距離在門檻內也要確認打架區沒被第三隻卡住（有的話踏近會被碰撞頂回、甩尾永遠空揮）
+        const blocker = dAtk <= FIGHT_CLOSE_DIST + 10 ? duelLaneBlocker(F) : null;
+        if (dAtk > FIGHT_CLOSE_DIST + 10 || blocker) {
+          // 2026-12-25：距離被外力推開／被第三隻卡住 → 這幀先不出手。
+          // 被第三隻卡住且兩隻都沒在攻擊 → 先一起走到旁邊乾淨的位置；不能換位才各自走近。
+          let shifting = false;
+          if (blocker && !aBusy0 && !bBusy0) shifting = duelRelocateStep(F);
+          if (!shifting) {
+            if (a.state !== 'ATTACK') duelSteer(a, b);
+            if (b.state !== 'ATTACK') duelSteer(b, a);
+          }
+        } else {
+          F.shift = null;
+          // 2026-12-26 對位：出手前先把兩隻的面向調正（站著原地轉，不瞬移）。
+          // 若帶著誤差甩尾，轉完 90 度後兩隻不會平行側身 —— 膠囊碰撞會把中心距停在
+          // 77~108（誤差越大停越遠），正常長度 72 的尾巴就掃不到對手（甩尾空揮）。
+          let squareUp = false;
+          for (const pair of [[a, b], [b, a]]) {
+            const p = pair[0], opp = pair[1];
+            if (p.state === 'ATTACK') continue;   // 收招中的朝向由動畫接管，不能改
+            const want = Math.atan2(opp.pos.y - p.pos.y, opp.pos.x - p.pos.x);
+            const err = angDiff(want, p.heading);
+            if (Math.abs(err) <= FIGHT_FACE_TOLERANCE) continue;
+            p.heading += constrain(err, -FIGHT_FACE_TURN, FIGHT_FACE_TURN);
+            p.walkTarget = null;   // 站好對位：清掉走位路徑，免得走路轉向又把朝向拉回去
+            p.walkQueue = [];
+            squareUp = true;
+          }
+          if (!squareUp) {
+            duelStrike(F, a, b);
+            duelStrike(F, b, a);
+          }
+        }
+        duelCloseIn(F);
         const aBusy = a.state === 'ATTACK', bBusy = b.state === 'ATTACK';
         const doneA = F.nA >= F.needA, doneB = F.nB >= F.needB;
-        if (doneA && doneB && !aBusy && !bBusy) { duelSeparate(); return; }
-        if (++F.phaseT > FIGHT_ATTACK_TIMEOUT) { duelSeparate(); return; }
+        // 2026-12-24 競爭模式：搶裝置打完 → 頭碰頭；生存互鬥 → 判勝負（輸家定格）
+        if (doneA && doneB && !aBusy && !bBusy) {
+          if (F.steal) { duelBeginHeadToHead(F); return true; }
+          if (F.survival) { survivalFightResult(F, S || survival); return true; }
+          if (F.courtship) { courtshipFightResult(F); return true; }   // 求偶互鬥：判勝負後交回求偶流程
+          duelSeparate(F);
+          return true;
+        }
+        if (++F.phaseT > FIGHT_ATTACK_TIMEOUT) {
+          if (F.steal) { duelBeginHeadToHead(F); return true; }
+          if (F.survival) { survivalFightResult(F, S || survival); return true; }
+          if (F.courtship) { courtshipFightResult(F); return true; }
+          duelSeparate(F);
+          return true;
+        }
+        return true;
+      }
+      return false;
+    }
+
+    // 生存戰單場推進（多場並行）：APPROACH/THREAT/ATTACK 走共用流程，
+    // 搶裝置戰另外走 HEAD → TOUCH → FLY（裝置浮起→飄移→落下）→ 落地轉移。
+    function stepSurvivalFight(F, S) {
+      if (!F || !S) return;
+      F.totalT++;
+      if (F.totalT > FIGHT_TOTAL_TIMEOUT) {
+        if (F.steal) {
+          // 搶裝置戰超時：只把前段（走近／對峙／互攻）強制切到頭碰頭流程；
+          // 已在 HEAD/TOUCH/FLY 時不可再每幀重設回 HEAD（會永遠卡住），
+          // 讓正常的 HEAD 逾時 → TOUCH 60 幀 → FLY 144 幀自己收尾。
+          if (F.phase === 'APPROACH' || F.phase === 'THREAT' || F.phase === 'ATTACK') {
+            duelBeginHeadToHead(F);
+            return;
+          }
+          if (F.phase === 'HEAD') {
+            F.a.walkTarget = null; F.b.walkTarget = null;
+            for (const c of [F.a, F.b]) if (c.emotionName) c.stopEmotion();
+            F.phase = 'TOUCH';
+            F.phaseT = 0;
+          }
+        } else {
+          survivalFightResult(F, S);
+          return;
+        }
+      }
+      if (stepDuelCombat(F, S)) return;
+      const a = F.a, b = F.b;
+
+      /* ==== 競爭模式（生存）：搶裝置打完的「頭碰頭」 ==== */
+      if (F.phase === 'HEAD') {
+        // 冠軍收起情緒走向目標；目標原地站好、維持受到威脅並轉向面對冠軍
+        const champ = F.champ || a;
+        const tgt = (F.b === champ) ? a : b;
+        tgt.stealAnchor = true;   // 目標原地當錨點（不被碰撞推走，冠軍才能真的貼上頭碰頭）
+        headSteer(champ, tgt);
+        holdStill(tgt);
+        if (tgt.emotionName !== 'THREATENED') tgt.startEmotion('THREATENED');
+        if (tgt.state !== 'ATTACK') {
+          const want = Math.atan2(champ.pos.y - tgt.pos.y, champ.pos.x - tgt.pos.x);
+          tgt.heading += constrain(angDiff(want, tgt.heading), -FIGHT_FACE_TURN, FIGHT_FACE_TURN);
+        }
+        const dH = Math.hypot(a.pos.x - b.pos.x, a.pos.y - b.pos.y);
+        // 到點容差 16＝走路的到點門檻（wdist<16 就收路徑點、不再前進）：
+        // 冠軍最後停在距目標 [120,136) 的位置，其中 124~136 是「頭碰頭門檻 120 進不去、
+        // 剩餘距離又小於 16 所以走路一開始就被收掉」的死角 —— 必須把 136 也算頭碰頭，
+        // 否則會永遠停在差幾步的地方（2026-12-24 第一版就卡死在這裡）
+        if (dH <= HEAD_TOUCH_DIST + 4 || ++F.phaseT > HEAD_APPROACH_TIMEOUT) {
+          F.phase = 'TOUCH';
+          F.phaseT = 0;
+          a.walkTarget = null; b.walkTarget = null;
+          if (tgt.emotionName) tgt.stopEmotion();
+        }
         return;
       }
 
-      if (F.phase === 'SEPARATE') {
-        const aGone = !a.walkTarget, bGone = !b.walkTarget;
-        if ((aGone && bGone) || ++F.phaseT > FIGHT_SEPARATE_TIMEOUT) endColonyFight();
+      if (F.phase === 'TOUCH') {
+        // 頭碰頭停留一下 → 進入裝置轉移（FLY：浮起→飄移→落下），不再瞬間轉移
+        const champ = F.champ || a;
+        const tgt = (F.b === champ) ? a : b;
+        champ.stealAnchor = true;   // 頭碰頭到裝置飛行落地：雙方固定位置，裝置錨點才不會漂移
+        tgt.stealAnchor = true;
+        holdStill(champ);
+        holdStill(tgt);
+        for (const pair of [[a, b], [b, a]]) {
+          const p = pair[0], opp = pair[1];
+          if (p.state === 'ATTACK') continue;
+          const want = Math.atan2(opp.pos.y - p.pos.y, opp.pos.x - p.pos.x);
+          p.heading += constrain(angDiff(want, p.heading), -FIGHT_FACE_TURN, FIGHT_FACE_TURN);
+        }
+        if (++F.phaseT >= HEAD_TOUCH_FRAMES) {
+          // 2026-12-25 使用者需求：先在原個體頭上向上浮起約個體高度 → 飄到新個體頭部上方同高度
+          // → 再往下落到新個體頭上（裝置離開原頭頂後改由 renderDeviceFly 畫在飛行座標）
+          F.phase = 'FLY';
+          F.phaseT = 0;
+          const from = headDeviceAnchor(champ);
+          const to = headDeviceAnchor(tgt);
+          F.fly = {
+            from: from, to: to,
+            cur: { x: from.x, y: from.y, z: from.z },
+            h0: champ.heading, h1: tgt.heading, curHeading: champ.heading
+          };
+          tgt.hasHeadDevice = false;
+          champ.hasHeadDevice = false;
+        }
         return;
       }
+
+      if (F.phase === 'FLY') {
+        const champ = F.champ || a;
+        const tgt = (F.b === champ) ? a : b;
+        champ.stealAnchor = true;
+        tgt.stealAnchor = true;
+        holdStill(champ);
+        holdStill(tgt);
+        const fl = F.fly;
+        if (!fl) { finishStealFight(F, S, champ, tgt); return; }
+        const ft = F.phaseT++;
+        const total = DEVICE_FLY_RISE + DEVICE_FLY_CROSS + DEVICE_FLY_DESC;
+        if (ft < total) {
+          // 各段用 smoothstep01 加減速（段與段接縫速度 0，不會頓一下）
+          if (ft < DEVICE_FLY_RISE) {
+            // ① 垂直向上浮起（約一個體高）
+            const p = smoothstep01(ft / DEVICE_FLY_RISE);
+            fl.cur.x = fl.from.x;
+            fl.cur.y = fl.from.y;
+            fl.cur.z = fl.from.z + DEVICE_FLY_LIFT * p;
+            fl.curHeading = fl.h0;
+          } else if (ft < DEVICE_FLY_RISE + DEVICE_FLY_CROSS) {
+            // ② 等高度水平飄到新個體頭部上方（高度維持浮起量）
+            const p = smoothstep01((ft - DEVICE_FLY_RISE) / DEVICE_FLY_CROSS);
+            fl.cur.x = lerp(fl.from.x, fl.to.x, p);
+            fl.cur.y = lerp(fl.from.y, fl.to.y, p);
+            fl.cur.z = lerp(fl.from.z, fl.to.z, p) + DEVICE_FLY_LIFT;
+            fl.curHeading = fl.h0 + angDiff(fl.h1, fl.h0) * p;
+          } else {
+            // ③ 垂直往下落到新個體頭上
+            const p = smoothstep01((ft - DEVICE_FLY_RISE - DEVICE_FLY_CROSS) / DEVICE_FLY_DESC);
+            fl.cur.x = fl.to.x;
+            fl.cur.y = fl.to.y;
+            fl.cur.z = fl.to.z + DEVICE_FLY_LIFT * (1 - p);
+            fl.curHeading = fl.h1;
+          }
+          return;
+        }
+        // 落地：裝置歸冠軍頭上、目標失去裝置 → 收掉這場搶裝置戰
+        fl.cur.x = fl.to.x; fl.cur.y = fl.to.y; fl.cur.z = fl.to.z;
+        finishStealFight(F, S, champ, tgt);
+        return;
+      }
+    }
+
+    // 搶裝置戰收尾（FLY 落地）：冠軍戴上裝置、目標失去裝置；釋放雙方並自 S.fights 移除；
+    // 搶裝置順序前進一格（S.stealIdx++，下一幀 updateSurvival 再換下一隻冠軍）
+    function finishStealFight(F, S, champ, tgt) {
+      champ.hasHeadDevice = true;
+      tgt.hasHeadDevice = false;
+      F.fly = null;
+      if (S) {
+        const idx = S.fights.indexOf(F);
+        if (idx >= 0) S.fights.splice(idx, 1);
+        S.stealIdx++;
+        S.stealTarget = null;
+      }
+      releaseDuelParticipants(F);
     }
 
     /* ==== 2026-12-22 修正③：陸地身體碰撞 helper ==== */
@@ -6985,7 +7834,9 @@
       if (!c) return false;
       if (!COLLIDE_LAND_STATES[c.state] && !COLLIDE_WATER_STATES[c.state]) return false;
       if (c.climbPitch !== 0) return false;   // 爬牆姿態（身體垂直）不參與
-      if (c.isGliding) return false;
+      // 只排除「真的在飛」的滑翔狀態（isGliding 現在含 SURVIVAL_FROZEN，
+      // 打輸定格者仍要有碰撞箱，所以改看明確狀態）
+      if (c.state === 'GLIDING' || c.state === 'GLIDE_LANDED') return false;
       if (c.pos.z >= 5) return false;         // 騰空（身體高於地面）不參與
       return true;
     }
@@ -6996,6 +7847,10 @@
     //   往池心推＝在自己地盤裡移動，一律放行（被建築擋的情況在池裡不存在）。
     //   爬出水面（POOL_CLIMBING_OUT，身體已浮回 z=0、正在往岸上走）走一般陸地規則。
     function collideBlocked(c, dx, dy) {
+      // 生存戰定格者（SURVIVAL_FROZEN）釘在原地推不動：推力全給對方，
+      // 但他的碰撞箱還在 —— 別的生物一樣會被他擋住、不會疊模。
+      if (c.state === 'SURVIVAL_FROZEN') return true;
+      if (c.stealAnchor) return true;   // 搶裝置頭碰頭／裝置轉移中的雙方固定原地（推力全給對方）
       if (COLLIDE_WATER_STATES[c.state] && c.state !== 'POOL_CLIMBING_OUT') {
         return poolBlocksAt(c.pos.x, c.pos.y) && !poolBlocksAt(dx, dy);
       }
@@ -7037,8 +7892,19 @@
             const aBlk = collideBlocked(A, A.pos.x + ax, A.pos.y + ay);
             const bBlk = collideBlocked(B, B.pos.x + bx, B.pos.y + by);
             if (aBlk && bBlk) continue;
-            if (aBlk) { bx -= ax; by -= ay; ax = 0; ay = 0; }
-            else if (bBlk) { ax -= bx; ay -= by; bx = 0; by = 0; }
+            // 2026-12-27 修正（求偶尾疊卡死根因）：推力轉給對方時位移會變兩倍，
+            // 但轉移後的目的地「沒重新驗過」（原本只驗了一半）→ 整隻被擠進大樓 62 邊距帶、
+            // 甚至牆體內；之後行走逐軸回退每幀都擋、生物永久定格。
+            // 轉移後先驗一次：會撞障礙就退回「只套用原本驗過的那半」（對方的推力放棄）。
+            if (aBlk) {
+              const tx = bx - ax, ty = by - ay;
+              if (!collideBlocked(B, B.pos.x + tx, B.pos.y + ty)) { bx = tx; by = ty; }
+              ax = 0; ay = 0;
+            } else if (bBlk) {
+              const tx = ax - bx, ty = ay - by;
+              if (!collideBlocked(A, A.pos.x + tx, A.pos.y + ty)) { ax = tx; ay = ty; }
+              bx = 0; by = 0;
+            }
             A.pos.x += ax; A.pos.y += ay;
             B.pos.x += bx; B.pos.y += by;
             moved = true;
@@ -7048,15 +7914,1420 @@
       }
     }
 
+    /* ===================================================================
+       競爭模式 ➔ 生存（2026-12-24 使用者需求，競爭模式第一分支）
+       流程：① 族群中「帶子的雌性」全部變沒帶子；
+             ② 地圖上新增「帶子雌性數 × 2」隻個體（雌雄正好 1:1、頭上沒有裝置）；
+             ③ 新個體同性別兩兩開打 —— 輸家原地 T 字定格（滑翔姿勢）、
+                贏家開心 2~3 秒後找下一個對手，打到各性別只剩一隻冠軍；
+             ④ 兩隻冠軍各自去找一隻「同性別、頭上有裝置」的個體（主角也算）
+                打一架，打完頭碰頭 → 頭上裝置轉移到冠軍身上；
+             ⑤ 全部結束後打輸的解凍、新個體留下加入族群，與一般成員無異。
+       規則：同性別才互打；全程不瞬移（接近都用走的）；
+             生存戰期間一般互鬥停擺（updateColonyFight 開頭會擋掉）。 */
+    let survival = null;
+
+    function updateSurvivalButton() {
+      const btn = document.getElementById('btn-survival');
+      if (!btn) return;
+      if (survival) {
+        btn.textContent = '競爭模式：生存進行中…';
+        btn.classList.add('active');
+      } else {
+        btn.textContent = '競爭模式 ➔ 生存';
+        btn.classList.remove('active');
+      }
+    }
+
+    // 提示訊息：按鈕文字暫時顯示，2.2 秒後復原
+    function flashSurvivalBtn(msg) {
+      const btn = document.getElementById('btn-survival');
+      if (!btn) return;
+      btn.textContent = msg;
+      setTimeout(function () { updateSurvivalButton(); }, 2200);
+    }
+
+    // 生成落點檢查：不切進大樓、不在水池／橋上、離主角與所有成員夠遠
+    function survivalSpotOk(x, y, gap) {
+      if (x < ROAM_MIN_X + 300 || x > AIR_WALL_X - 100) return false;
+      if (y < -ROAM_HALF_Y + 300 || y > ROAM_HALF_Y - 300) return false;
+      if (hitBuilding(x, y, BUILDING_MARGIN)) return false;
+      if (pointOnBridge(x, y)) return false;
+      for (const p of POOLS) {
+        if (Math.abs(x - p.x) < p.w / 2 + 60 && Math.abs(y - p.y) < p.h / 2 + 60) return false;
+      }
+      if (creature && Math.hypot(x - creature.pos.x, y - creature.pos.y) < COLONY_HERO_GAP) return false;
+      if (gap > 0) {
+        for (const m of colony) {
+          if (Math.hypot(x - m.pos.x, y - m.pos.y) < gap) return false;
+        }
+      }
+      return true;
+    }
+
+    // 新增 2n 隻生存戰參賽者（n 公 n 母、頭上沒有裝置），落在同一個群集裡
+    // （群集化讓「相互靠近開打」的接近距離短，不會走到逾時）
+    function spawnSurvivalFighters(n) {
+      const want = [];
+      for (let i = 0; i < n; i++) { want.push('male'); want.push('female'); }
+      for (let i = want.length - 1; i > 0; i--) {
+        const j = int(random(i + 1));
+        const t = want[i]; want[i] = want[j]; want[j] = t;
+      }
+      // 群集中心：先試「族群成員附近」（離既有成員近 → 互鬥與搶裝置的路程短、
+      // 直線被大樓擋到的機率低），抽不到再退回全圖隨機空地
+      let cx = 0, cy = 0, okC = false;
+      for (let t = 0; t < 60 && !okC && colony.length; t++) {
+        const o = colony[int(random(colony.length))];
+        const angC = random(TWO_PI);
+        const rC = random(900, 2200);
+        const x = o.pos.x + Math.cos(angC) * rC;
+        const y = o.pos.y + Math.sin(angC) * rC;
+        if (survivalSpotOk(x, y, 0)) { cx = x; cy = y; okC = true; }
+      }
+      for (let t = 0; t < 200 && !okC; t++) {
+        const x = random(ROAM_MIN_X + 900, AIR_WALL_X - 500);
+        const y = random(-ROAM_HALF_Y + 900, ROAM_HALF_Y - 900);
+        if (survivalSpotOk(x, y, 0)) { cx = x; cy = y; okC = true; }
+      }
+      if (!okC) { cx = -8000; cy = 0; }   // 理論上抽不到（機率趨近 0）的兜底
+      const out = [];
+      for (let i = 0; i < want.length; i++) {
+        let sx = 0, sy = 0, ok = false;
+        for (let t = 0; t < 300 && !ok; t++) {
+          const rMax = 700 + t * 60;                  // 前段密集、放不下就逐步往外地找
+          const ang = random(TWO_PI);
+          const r = Math.sqrt(random()) * rMax;
+          const x = cx + Math.cos(ang) * r;
+          const y = cy + Math.sin(ang) * r;
+          if (survivalSpotOk(x, y, COLONY_MIN_GAP)) { sx = x; sy = y; ok = true; }
+        }
+        if (!ok) continue;   // 實務上不會發生；發生就少一隻（流程照走）
+        const c = new SmoothAlignCrawler(sx, sy);
+        c.isColony = true;
+        c.colonyGender = want[i];
+        c.colonyCarryBaby = false;
+        c.hasHeadDevice = false;      // 頭上沒有裝置
+        c.survivalNew = true;         // 排程由 updateSurvival 管（不漫遊、不游泳、不爬牆）
+        c.heading = random(TWO_PI);
+        c.targetHeading = c.heading;
+        c.state = 'WAITING';
+        c.waitTimer = int(random(60, 180));
+        c.moveTotalFrames = int(random(130, 230));
+        c.moveCurrentFrame = 0;
+        c.colonyActTimer = 100000000; // 鎖住一般排程（雙保險，updateColony 也會跳過）
+        c.currentModeName = '競爭模式：生存戰參賽者';
+        colony.push(c);
+        out.push(c);
+      }
+      return out;
+    }
+
+    // 啟動生存戰：帶子雌性 → 沒帶子；新增 2×帶子數隻（雌雄 1:1、無裝置）
+    function startSurvivalMode() {
+      if (courtship) { flashSurvivalBtn('競爭模式：求偶進行中'); return; }   // 兩個分支互斥
+      if (survival) return;   // 進行中不重複啟動
+      if (!colonyEnabled || !colony.length) {
+        flashSurvivalBtn('競爭模式：先開啟族群系統');
+        return;
+      }
+      if (colonyFight) endColonyFight();   // 收掉進行中的一般互鬥
+      let moms = 0;
+      for (const c of colony) {
+        if (c.colonyGender === 'female' && c.colonyCarryBaby) {
+          c.colonyCarryBaby = false;   // ① 帶子的雌性 → 沒帶子
+          moms++;
+        }
+      }
+      colonyBabies = 0;
+      updateColonyButton();
+      if (moms === 0) {
+        flashSurvivalBtn('競爭模式：沒有帶子的雌性');
+        return;
+      }
+      const fighters = spawnSurvivalFighters(moms);   // ② 新增 2×moms 隻
+      if (!fighters.length) {
+        flashSurvivalBtn('競爭模式：新增個體失敗');
+        return;
+      }
+      survival = {
+        phase: 'FIGHT', n: moms, fighters: fighters,
+        stealQueue: [], stealIdx: 0, stealTarget: null,
+        fights: [], rests: []      // 2026-12-25：多場同時並行（fights）＋各贏家的開心倒數（rests）
+      };
+      updateSurvivalButton();
+    }
+
+    // 輸家：原地 T 字定格（SURVIVAL_FROZEN 沿用滑翔 T 字姿渲染、不再移動）
+    function freezeLoser(c) {
+      if (c.emotionName) c.stopEmotion();
+      c.walkTarget = null;
+      c.walkQueue = [];
+      c.inColonyDuel = false;
+      c.state = 'SURVIVAL_FROZEN';
+      c.survivalDefeated = true;
+      c.speed = 0;
+      c.manualSpeed = 0;
+      c.isMoving = false;
+      c.isTurning = false;
+      c.pos.z = c.groundHeightAt(c.pos.x, c.pos.y);
+      c.currentModeName = '競爭模式：被打輸，原地 T 字定格 😵';
+    }
+
+    // 生存互鬥分出勝負（2026-12-25 多場並行版）：
+    // 自 S.fights 移除該場、解除雙方鎖定 → 輸家原地定格；贏家開心 2~3 秒（push 進 S.rests），
+    // 慶祝倒數結束後設 survivalSeek=true → 由 scheduleSurvivalFights 直接去找下一個對手。
+    function survivalFightResult(F, S) {
+      if (!F || !F.survival || F.steal) return;
+      if (!S) S = survival;
+      const aWins = random() < 0.5;
+      const winner = aWins ? F.a : F.b;
+      const loser = aWins ? F.b : F.a;
+      if (S) {
+        const idx = S.fights.indexOf(F);
+        if (idx >= 0) S.fights.splice(idx, 1);
+      }
+      releaseDuelParticipants(F);
+      winner.survivalSeek = false;
+      loser.survivalSeek = false;
+      freezeLoser(loser);
+      if (S && winner.startEmotion('HAPPY')) {
+        S.rests.push({ c: winner, t: 0, len: int(random(120, 181)) });   // 2~3 秒 @60fps
+      } else {
+        winner.survivalSeek = true;   // 無法當時慶祝（例如還在收攻擊招）→ 收完直接去找下一個
+      }
+    }
+
+    // 頭碰頭：只有冠軍走向目標（目標原地等待），停在兩顆頭剛好貼上的距離
+    function headSteer(p, opp) {
+      if (p.state === 'ATTACK') return;
+      if (p.emotionName === 'THREATENED') return;
+      const dx = opp.pos.x - p.pos.x, dy = opp.pos.y - p.pos.y;
+      const d = Math.hypot(dx, dy) || 1;
+      if (d <= HEAD_TOUCH_DIST + 4) return;
+      p.state = 'CRAWLING';
+      p.speed = 0;
+      p.isMoving = true;
+      p.isTurning = false;
+      p.moveCurrentFrame = 0;
+      p.moveTotalFrames = 800;
+      // 直接走向對手中心：貼到膠囊最小中心距（156）就被碰撞擋住，
+      // 不會因走路到點門檻（16）停在 172 外；HEAD 判定 dH ≤ HEAD_TOUCH_DIST+4 就進 TOUCH。
+      p.walkTarget = {
+        x: constrain(opp.pos.x, ROAM_MIN_X + 60, AIR_WALL_X - 60),
+        y: constrain(opp.pos.y, -(ROAM_HALF_Y - 60), ROAM_HALF_Y - 60)
+      };
+      p.currentModeName = '競爭模式：走向目標，搶奪頭上裝置 😾';
+    }
+
+    // 讓個體在頭碰頭階段原地站好（不讓停頓倒數到點觸發下一次漫遊）
+    function holdStill(c) {
+      if (c.state === 'ATTACK') return;    // 攻擊動作讓它播完
+      if (c.state === 'MANUAL') return;    // 主角手動狀態本來就穩定
+      if (c.state !== 'WAITING') {
+        c.state = 'WAITING';
+        c.speed = 0;
+        c.isMoving = false;
+        c.isTurning = false;
+        c.walkTarget = null;
+        c.walkQueue = [];
+      }
+      if (c.waitTimer < 60) c.waitTimer = 60;
+    }
+
+    // 搶裝置打完 → 進入「頭碰頭」階段
+    function duelBeginHeadToHead(F) {
+      if (!F) return;
+      F.phase = 'HEAD';
+      F.phaseT = 0;
+      F.a.walkTarget = null;
+      F.b.walkTarget = null;
+      if (F.champ && F.champ.emotionName) F.champ.stopEmotion();
+    }
+
+    // 這隻能不能當搶裝置的目標（同性別＋頭上有裝置的條件在 pickStealTarget 檢查）
+    function stealEligible(c) {
+      if (c.inColonyDuel) return false;
+      if (c.survivalDefeated) return false;
+      if (c.poolMode || c.poolDecided) return false;
+      if (c.climbPitch !== 0 || c.pos.z > 5 || c.isGliding || c.climbApproachPending) return false;
+      const st = c.state;
+      return st === 'CRAWLING' || st === 'WAITING' || st === 'ALIGNING_TURN' || st === 'MANUAL';
+    }
+
+    // 兩點之間的直線能不能走過去：中途切到大樓、水池（橋面除外），
+    // 或有生存戰定格者（推不動）擋在線上 → false。
+    // 2026-12-24：挑互鬥配對與搶裝置目標時用這個過濾 —— 直線被擋還硬走，
+    // 只會頂在障礙物上把各階段逾時全燒光（第一版的生存戰就是這樣超過測試幀數上限的）
+    function walkPathClear(x1, y1, x2, y2) {
+      const dx = x2 - x1, dy = y2 - y1;
+      const len = Math.hypot(dx, dy) || 1;
+      const steps = Math.min(120, Math.max(2, Math.ceil(len / 100)));
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const x = x1 + dx * t, y = y1 + dy * t;
+        if (hitBuilding(x, y, BUILDING_MARGIN)) return false;
+        if (!pointOnBridge(x, y)) {
+          for (const p of POOLS) {
+            if (Math.abs(x - p.x) < p.w / 2 + 40 && Math.abs(y - p.y) < p.h / 2 + 40) return false;
+          }
+        }
+      }
+      if (survival) {
+        for (const f of survival.fighters) {
+          if (f.state !== 'SURVIVAL_FROZEN') continue;
+          const tt = Math.max(0, Math.min(1,
+            ((f.pos.x - x1) * dx + (f.pos.y - y1) * dy) / (len * len)));
+          if (Math.hypot(f.pos.x - (x1 + dx * tt), f.pos.y - (y1 + dy * tt)) < 100) return false;
+        }
+      }
+      return true;
+    }
+
+    // 隨機挑一個搶奪目標：同性別＋頭上有裝置＋不忙（主角也算目標）。
+    // 為了不走到逾時：先取「走得到（≤6000）」的候選隨機抽，沒有就用最近的一隻。
+    function pickStealTarget(champ) {
+      const cand = [];
+      for (const c of colony) {
+        if (c === champ) continue;
+        if (c.hasHeadDevice === false) continue;
+        if (c.colonyGender !== champ.colonyGender) continue;
+        if (!stealEligible(c)) continue;
+        cand.push(c);
+      }
+      if (creature && creatureGender === champ.colonyGender &&
+          creature.hasHeadDevice !== false && stealEligible(creature)) {
+        cand.push(creature);   // 主角也算目標
+      }
+      if (!cand.length) return null;
+      // 直線被大樓／水池／定格者擋住的候選先過濾：硬走會頂在障礙物上、
+      // 把 APPROACH 與 HEAD 的逾時全燒光（全被擋時才退回原清單，靠逾時收尾）
+      const clearCand = [];
+      for (const c of cand) {
+        if (walkPathClear(champ.pos.x, champ.pos.y, c.pos.x, c.pos.y)) clearCand.push(c);
+      }
+      const usable = clearCand.length ? clearCand : cand;
+      const near = [], far = [];
+      for (const c of usable) {
+        const d = Math.hypot(c.pos.x - champ.pos.x, c.pos.y - champ.pos.y);
+        if (d <= 6000) near.push(c); else far.push([c, d]);
+      }
+      if (near.length) return near[int(random(near.length))];
+      far.sort(function (p, q) { return p[1] - q[1]; });
+      return far[0][0];
+    }
+
+    // 全部結束：打輸的解凍、參賽者解除鎖定並留下加入族群
+    function finishSurvival() {
+      const S = survival;
+      if (!S) return;
+      for (const f of S.fighters) {
+        if (f.survivalDefeated) {
+          f.survivalDefeated = false;
+          f.state = 'WAITING';
+          f.waitTimer = f.getRandomWaitFrames();
+          f.speed = 0;
+          f.isMoving = false;
+          f.isTurning = false;
+          f.pos.z = f.groundHeightAt(f.pos.x, f.pos.y);
+          f.currentModeName = '族群：自由漫遊';
+        }
+        f.survivalNew = false;
+        f.survivalSeek = false;
+        f.walkTarget = null;
+        f.colonyActTimer = int(random(180, 1200));
+      }
+      if (S.fights) S.fights.length = 0;
+      if (S.rests) S.rests.length = 0;
+      survival = null;
+      updateSurvivalButton();
+    }
+
+    // 強制中止生存戰（族群被清空／despawn）：解除所有並行場次雙方的鎖定與情緒、清掉飛行裝置
+    function abortSurvival() {
+      const S = survival;
+      if (!S) return;
+      if (S.fights) {
+        for (const F of S.fights) {
+          for (const c of [F.a, F.b]) {
+            if (!c) continue;
+            c.inColonyDuel = false;
+            c.walkTarget = null;
+            c.walkQueue = [];
+            c.stealAnchor = false;
+            if (c.emotionName) c.stopEmotion();
+            if (c === creature && manualMode && c.state !== 'ATTACK') {
+              c.state = 'MANUAL';
+              c.speed = 0;
+              c.isMoving = false;
+              c.isTurning = false;
+            }
+          }
+          F.fly = null;
+        }
+      }
+      if (S.rests) {
+        for (const r of S.rests) if (r.c && r.c.emotionName === 'HAPPY') r.c.stopEmotion();
+      }
+      survival = null;
+      updateSurvivalButton();
+    }
+
+    /* ==== 2026-12-25 使用者需求：裝置轉移動畫＋生存戰同時多場互鬥 ==== */
+
+    // 頭上裝置（紅點中心）的世界座標：頭中心 local x=42、裝置再 +9 → 沿 heading 51；z 再 +9
+    function headDeviceAnchor(c) {
+      const ch = Math.cos(c.heading), sh = Math.sin(c.heading);
+      return { x: c.pos.x + ch * 51, y: c.pos.y + sh * 51, z: c.pos.z + 9 };
+    }
+
+    // 在世界座標 (x,y,z) 畫「頭上裝置」：紅點（含光暈）＋兩根天線（不含鯊魚鰭，鰭屬生物本體）
+    // 與 render() 內裝置同一組造型；原點＝紅點中心，天線相對位置 (0,±4,2)
+    function drawHeadDeviceAt(x, y, z, heading, pulse) {
+      push();
+      translate(x, y, z);
+      rotateZ(heading);
+      if (pulse > 0.02) {
+        push();
+        noStroke();
+        noLights();
+        fill(255, 70, 60, 120 * pulse);
+        box(5.4 + 2.8 * pulse);
+        pop();
+        setupLighting();
+      }
+      push();
+      noStroke();
+      emissiveMaterial(255, 30 + 130 * pulse, 30 + 110 * pulse);
+      fill(255, 40 + 150 * pulse, 40 + 130 * pulse);
+      const dotSize = 2 + 1.8 * pulse;
+      box(dotSize, dotSize, dotSize);
+      pop();
+      clearEmissive();
+      push();
+      noStroke();
+      fill(150, 155, 165);
+      translate(0, -4, 2);
+      box(1.0, 1.0, 6);
+      pop();
+      push();
+      noStroke();
+      fill(150, 155, 165);
+      translate(0, 4, 2);
+      box(1.0, 1.0, 6);
+      pop();
+      pop();
+    }
+
+    // 飛行中的頭頂裝置（每幀在 renderColony 之後畫）：搶裝置戰 FLY 階段的 cur 座標
+    function renderDeviceFly() {
+      if (!survival || !survival.fights) return;
+      for (const F of survival.fights) {
+        if (F.phase !== 'FLY' || !F.fly) continue;
+        const fl = F.fly;
+        drawHeadDeviceAt(fl.cur.x, fl.cur.y, fl.cur.z, fl.curHeading || 0, 0);
+      }
+    }
+
+    // 2026-12-25：生存戰並行排程（每性別分開）
+    // ① 先讓慶祝完的贏家（survivalSeek）挑下一個「還沒打輸且沒在打架」的同性別個體開打
+    //    （直線可走的優先、再看最近）
+    // ② 剩下的待命者兩兩配對、同幀一起開打 → 多場並行，不再一場一場等
+    function scheduleSurvivalFights(S) {
+      if (!S) return;
+      const resting = new Set();
+      for (const r of S.rests) resting.add(r.c);
+      for (const sex of ['male', 'female']) {
+        const pool = [];
+        for (const f of S.fighters) {
+          if (f.colonyGender !== sex) continue;
+          if (f.survivalDefeated || f.inColonyDuel || resting.has(f)) continue;
+          if (!fightEligible(f)) continue;
+          pool.push(f);
+        }
+        // ① 贏家找下一個對手
+        for (const s of pool) {
+          if (!s.survivalSeek || s.inColonyDuel) continue;
+          let best = null, bestClear = false, bestD = Infinity;
+          for (const c of pool) {
+            if (c === s || c.inColonyDuel || resting.has(c) || c.survivalDefeated) continue;
+            const d = Math.hypot(c.pos.x - s.pos.x, c.pos.y - s.pos.y);
+            const clr = walkPathClear(s.pos.x, s.pos.y, c.pos.x, c.pos.y);
+            if ((clr && !bestClear) || (clr === bestClear && d < bestD)) {
+              best = c; bestClear = clr; bestD = d;
+            }
+          }
+          if (!best) continue;
+          const F = makeColonyFight(s, best, 'survival', { survival: true });
+          if (!F) continue;
+          s.survivalSeek = false;
+          best.survivalSeek = false;
+          S.fights.push(F);
+        }
+        // ② 剩餘待命者兩兩配對（可走的優先、再看最近），配到不能配為止
+        for (let guard = 0; guard < 80; guard++) {
+          const rem = [];
+          for (const f of pool) {
+            if (f.survivalDefeated || f.inColonyDuel || resting.has(f)) continue;
+            if (!fightEligible(f)) continue;
+            rem.push(f);
+          }
+          if (rem.length < 2) break;
+          let pa = rem[0], pb = rem[1], bestD = Infinity, bestClear = false;
+          for (let i = 0; i < rem.length; i++) {
+            for (let j = i + 1; j < rem.length; j++) {
+              const d = Math.hypot(rem[i].pos.x - rem[j].pos.x, rem[i].pos.y - rem[j].pos.y);
+              const clr = walkPathClear(rem[i].pos.x, rem[i].pos.y, rem[j].pos.x, rem[j].pos.y);
+              if ((clr && !bestClear) || (clr === bestClear && d < bestD)) {
+                bestD = d; bestClear = clr; pa = rem[i]; pb = rem[j];
+              }
+            }
+          }
+          const F = makeColonyFight(pa, pb, 'survival', { survival: true });
+          if (!F) { freezeLoser(pb); continue; }   // 保險：配對失敗就讓一隻先出局，保證流程前進
+          S.fights.push(F);
+        }
+      }
+    }
+
+    // 每幀推進生存戰序列（由 updateColony 在 updateColonyFight 之後呼叫）
+    function updateSurvival() {
+      if (!survival) return;
+      if (!colonyEnabled || !colony.length) { abortSurvival(); return; }
+      const S = survival;
+      if (!S.fights) S.fights = [];
+      if (!S.rests) S.rests = [];
+      if (S.phase === 'REST') S.phase = 'FIGHT';   // 舊版相容（已不使用單一 REST 階段）
+
+      if (S.phase === 'FIGHT') {
+        // 1) 慶祝倒數：HAPPY 2~3 秒結束 → 該贏家直接進入「找下一個對手」狀態
+        for (let i = S.rests.length - 1; i >= 0; i--) {
+          const r = S.rests[i];
+          r.t++;
+          if (r.t >= r.len) {
+            if (r.c.emotionName === 'HAPPY') r.c.stopEmotion();
+            r.c.survivalSeek = true;
+            S.rests.splice(i, 1);
+          }
+        }
+        // 2) 並行推進所有進行中的場次
+        for (let i = S.fights.length - 1; i >= 0; i--) {
+          const F = S.fights[i];
+          if (!F || F.finished) { S.fights.splice(i, 1); continue; }
+          if (colony.indexOf(F.a) < 0 || colony.indexOf(F.b) < 0) {
+            // 防禦：參賽者被移出族群 → 解除並移除這場
+            releaseDuelParticipants(F);
+            S.fights.splice(i, 1);
+            continue;
+          }
+          stepSurvivalFight(F, S);
+        }
+        // 3) 冠軍判定：各性別還沒打輸的 ≤ 1，且所有場次與慶祝都結束 → 兩冠軍開始搶裝置
+        const alive = { male: [], female: [] };
+        for (const f of S.fighters) if (!f.survivalDefeated) alive[f.colonyGender].push(f);
+        if (alive.male.length <= 1 && alive.female.length <= 1 &&
+            S.fights.length === 0 && S.rests.length === 0) {
+          const cm = alive.male.length === 1 ? alive.male[0] : null;
+          const cf = alive.female.length === 1 ? alive.female[0] : null;
+          S.stealQueue = (random() < 0.5) ? [cm, cf].filter(Boolean)
+                                          : [cf, cm].filter(Boolean);
+          S.stealIdx = 0;
+          S.stealTarget = null;
+          S.phase = 'STEAL';
+          return;
+        }
+        // 4) 排程：贏家找下一個可打的；其餘待命者同時兩兩開打
+        scheduleSurvivalFights(S);
+        return;
+      }
+
+      if (S.phase === 'STEAL') {
+        // 進行中的搶裝置戰（循序：一場裝置落地才換下一隻冠軍）
+        for (let i = S.fights.length - 1; i >= 0; i--) {
+          const F = S.fights[i];
+          if (!F || F.finished) { S.fights.splice(i, 1); continue; }
+          const aGone = F.a !== creature && colony.indexOf(F.a) < 0;
+          const bGone = F.b !== creature && colony.indexOf(F.b) < 0;
+          if (aGone || bGone) {
+            releaseDuelParticipants(F);
+            S.fights.splice(i, 1);
+            S.stealTarget = null;
+            S.stealIdx++;
+            continue;
+          }
+          stepSurvivalFight(F, S);
+        }
+        if (S.fights.length > 0) return;
+        if (S.stealIdx >= S.stealQueue.length) { finishSurvival(); return; }
+        if (!S.stealTarget) {
+          const champ = S.stealQueue[S.stealIdx];
+          const tgt = pickStealTarget(champ);
+          if (!tgt) { S.stealIdx++; return; }   // 沒有目標就跳過這一輪
+          const F = makeColonyFight(champ, tgt, 'survival',
+                                    { survival: true, steal: true, champ: champ });
+          if (!F) { S.stealIdx++; return; }
+          S.fights.push(F);
+          S.stealTarget = tgt;
+          return;
+        }
+        // stealTarget 已設但打鬥不存在（防禦）→ 跳過這一輪
+        S.stealTarget = null;
+        S.stealIdx++;
+        return;
+      }
+    }
+
+    /* ==== 2026-12-27 競爭模式第二分支「求偶」（與「生存」完全分開）====
+       ① 抽出族群雄性的 30~50%（湊成偶數）兩兩一組，每組配一隻雌性（能配幾組就配幾組）
+       ② 兩隻雄性同時走到那隻雌性面前 → 一起對她做開心動作
+       ③ 兩隻面對面互相「受到威脅」→ 開始打架（複用 makeColonyFight 的共用流程）
+       ④ 打輸的直接走開（回復一般漫遊），打贏的轉過來面對觀戰的雌性
+       ⑤ 贏家與雌性一起開心 → 互相靠近 → 各自轉 180 度背對對方（尾巴疊在一起）
+         停一段時間 → 分開，該組結束
+       一輪跑完 courtship 回 null、按鈕復原，族群回到一般漫遊。 */
+    let courtship = null;   // { groups: [G], t }；null＝沒有在跑
+
+    function updateCourtshipButton() {
+      const btn = document.getElementById('btn-courtship');
+      if (!btn) return;
+      if (courtship) {
+        btn.textContent = '競爭模式：求偶進行中…';
+        btn.classList.add('active');
+      } else {
+        btn.textContent = '競爭模式 ➔ 求偶';
+        btn.classList.remove('active');
+      }
+    }
+
+    // 提示訊息：按鈕文字暫時顯示，2.2 秒後復原
+    function flashCourtshipBtn(msg) {
+      const btn = document.getElementById('btn-courtship');
+      if (!btn) return;
+      btn.textContent = msg;
+      setTimeout(function () { updateCourtshipButton(); }, 2200);
+    }
+
+    // 求偶中「站著等待」：停頓倒數每幀補滿，避免自動漫遊把參與者帶走
+    function courtIdle(c) {
+      if (!c || c.state === 'ATTACK') return;
+      c.state = 'WAITING';
+      c.speed = 0;
+      c.isMoving = false;
+      c.isTurning = false;
+      c.manualTurning = false;
+      c.walkTarget = null;
+      c.walkQueue = [];
+      if (c.waitTimer < 120) c.waitTimer = 120;
+      c.currentModeName = '求偶：原地等待 💕';
+    }
+
+    // 原地平滑轉向 (tx,ty)（用族群共用的 ALIGNING_TURN，不瞬移）：回傳 true＝已對好面向
+    function courtFace(c, tx, ty) {
+      if (!c || c.state === 'ATTACK') return false;
+      const want = Math.atan2(ty - c.pos.y, tx - c.pos.x);
+      const err = angDiff(want, c.heading);
+      if (Math.abs(err) <= COURT_TURN) {
+        c.heading = want;
+        c.speed = 0;
+        c.isMoving = false;
+        c.isTurning = false;
+        if (c.state === 'ALIGNING_TURN') c.state = 'WAITING';
+        if (c.waitTimer < 120) c.waitTimer = 120;
+        return true;
+      }
+      if (c.emotionName) c.stopEmotion();
+      c.manualTurning = false;
+      c.state = 'ALIGNING_TURN';
+      c.targetHeading = want;
+      c.walkTarget = null;
+      c.walkQueue = [];
+      c.currentModeName = '求偶：轉身面對 💕';
+      return false;
+    }
+
+    // 走到 (tx,ty)：複用互鬥的走位導引（平滑轉向、繞開不可動生物、不瞬移）
+    function courtWalk(c, tx, ty) {
+      if (!c || c.state === 'ATTACK') return;
+      if (c.emotionName) c.stopEmotion();
+      duelWalkToward(c, tx, ty, null);
+      c.currentModeName = '求偶：走向對方 💕';
+    }
+
+    // 雌性面前的站位（ang＝從雌性看出去的方位角）
+    function courtSpot(f, ang) {
+      return { x: f.pos.x + Math.cos(ang) * COURT_FACE_DIST,
+               y: f.pos.y + Math.sin(ang) * COURT_FACE_DIST };
+    }
+
+    // 落點可用（在可漫遊範圍內、不切大樓、不下水池）
+    function courtSpotOk(x, y) {
+      if (x < ROAM_MIN_X + 60 || x > AIR_WALL_X - 60) return false;
+      if (y < -(ROAM_HALF_Y - 60) || y > ROAM_HALF_Y - 60) return false;
+      if (hitBuilding(x, y, BUILDING_MARGIN)) return false;
+      if (poolBlocksAt(x, y)) return false;
+      return true;
+    }
+
+    // 目前挑的「面前角度」合不合格：站位本身可用、且「站位 ↔ 雌性」這段要通
+    //（打完架贏家才走得到她面前去背對尾疊）。
+    // 2026-12-27 壓測修正：拿掉「雄性 → 站位」的直線檢查 —— 雌性可能在幾千單位外，
+    // 長距離直線幾乎一定被大樓切斷（12 個角度全不合格 → 退回沒檢查的 fallback →
+    // 頂牆走到逾時 → 打架打在天邊）。走近改由 courtWalkDetour 繞路，不必先要求直線通。
+    function courtFrontReachable(G) {
+      const s1 = courtSpot(G.f, G.frontAng + COURT_GREET_ANGLE);
+      const s2 = courtSpot(G.f, G.frontAng - COURT_GREET_ANGLE);
+      if (!courtSpotOk(s1.x, s1.y) || !courtSpotOk(s2.x, s2.y)) return false;
+      if (duelWalkSegmentBlocked(s1.x, s1.y, G.f.pos.x, G.f.pos.y)) return false;
+      if (duelWalkSegmentBlocked(s2.x, s2.y, G.f.pos.x, G.f.pos.y)) return false;
+      return true;
+    }
+
+    // 以兩隻雄性的重心為基準，繞圈找一個「兩隻都走得到」的面前角度（找不到就退回正對重心）
+    function courtPickFront(G) {
+      const bx = (G.m1.pos.x + G.m2.pos.x) / 2, by = (G.m1.pos.y + G.m2.pos.y) / 2;
+      const base = Math.atan2(by - G.f.pos.y, bx - G.f.pos.x);   // 雌性 → 雄性重心
+      const start = int(random(12));
+      for (let i = 0; i < 12; i++) {
+        G.frontAng = base + ((start + i) % 12) * (TWO_PI / 12);
+        if (courtFrontReachable(G)) return true;
+      }
+      G.frontAng = base;
+      return false;
+    }
+
+    // 從 (px,py) 朝 (ux,uy) 方向找一個 dist 單位遠、走得到的落點（SPLIT 各退 100／SEPARATE 各退 420）
+    function courtAwaySpot(px, py, ux, uy, dist) {
+      const base = Math.atan2(uy, ux);
+      for (let i = 0; i < 8; i++) {
+        const off = (i === 0) ? 0 : (((i + 1) >> 1) * (TWO_PI / 8)) * (i % 2 ? 1 : -1);
+        const ang = base + off;
+        const tx = px + Math.cos(ang) * dist, ty = py + Math.sin(ang) * dist;
+        if (courtSpotOk(tx, ty) && !duelWalkSegmentBlocked(px, py, tx, ty)) return { x: tx, y: ty };
+      }
+      return { x: constrain(px + ux * dist, ROAM_MIN_X + 60, AIR_WALL_X - 60),
+               y: constrain(py + uy * dist, -(ROAM_HALF_Y - 60), ROAM_HALF_Y - 60) };
+    }
+
+    // 2026-12-27：兩隻之間的直線被大樓擋住時，先找出「直線上第一個被擋的點」，
+    // 再在它的垂直方向試多個偏移，找一個能繞過去的轉角點。
+    //（壓測實測：轉角點取在中點、偏移又小，長距離繞不開半路的大樓 → 頂牆走到逾時；
+    //  以第一個障礙為中心才能真的繞過去，走過去後下一輪重找又會以新障礙為中心，逐段推進。）
+    // 2026-12-27 第二輪壓測修正：
+    //  ① 偏移擴到 ±7000 —— 巨樓半寬可到 ~4400（w 7800~8800），±1300 繞不到邊；
+    //  ② 「P→b 全程通」改為偏好而非必要 —— 巨樓擋在半路時 P→b 幾乎必被擋，
+    //     兩個條件同時成立才回傳會找不到轉角 → 退回直走頂牆；改成先找兩段都通的，
+    //     找不到就接受「a→P 通」（走過去後每 90 幀／被推離再以新障礙重找，逐段推進）；
+    //  ③ 直線其實通時回傳 null（呼叫端直走，不要繞去中點）。
+    // 找不到回傳 null（呼叫端退回直走，靠逾時收尾）。
+    function courtMeetWayXY(ax, ay, bx, by) {
+      const dx = bx - ax, dy = by - ay;
+      const len = Math.hypot(dx, dy) || 1;
+      // 2026-12-27 壓測修正：連線方向「正規化到同一個半平面」再取垂直。
+      // 兩隻各自用自己的連線算垂直 —— w→f 與 f→w 方向相反、垂直也相反 →
+      // 各自挑的繞路側邊一北一南（實測：一隻繞巨樓北臉、一隻繞南臉），
+      // 兩側對走距離凍結、APPROACH2 走到逾時。正規化後「+offset」對雙方是
+      // 同一個世界方向 → 兩隻繞同一側、才真的會會合。
+      const flip = (dx < 0 || (dx === 0 && dy < 0));
+      const cdx = flip ? -dx : dx, cdy = flip ? -dy : dy;
+      const px = -cdy / len, py = cdx / len;   // 連線的垂直方向（世界座標一致）
+      const steps = Math.max(2, Math.ceil(len / 40));
+      let cx = 0, cy = 0, hit = false;
+      for (let i = 1; i <= steps; i++) {
+        const t = i / steps;
+        const x = ax + dx * t, y = ay + dy * t;
+        if (hitBuilding(x, y, BUILDING_MARGIN) || poolBlocksAt(x, y)) { cx = x; cy = y; hit = true; break; }
+      }
+      if (!hit) return null;   // 直線其實通 → 呼叫端直走
+      const offs = [200, -200, 400, -400, 650, -650, 950, -950, 1300, -1300,
+                    1800, -1800, 2500, -2500, 3400, -3400, 4500, -4500,
+                    5800, -5800, 7000, -7000];
+      let fallback = null;
+      for (const o of offs) {
+        const tx = cx + px * o, ty = cy + py * o;
+        if (!courtSpotOk(tx, ty)) continue;
+        if (duelWalkSegmentBlocked(ax, ay, tx, ty)) continue;
+        if (!duelWalkSegmentBlocked(tx, ty, bx, by)) return { x: tx, y: ty };   // 兩段都通：最佳
+        if (!fallback) fallback = { x: tx, y: ty };                             // 只有 a→P 通：先收著
+      }
+      return fallback;
+    }
+    function courtMeetWay(a, b) {
+      return courtMeetWayXY(a.pos.x, a.pos.y, b.pos.x, b.pos.y);
+    }
+
+    // 走到 (tx,ty)：直線通就直走；被大樓擋就先繞轉角點（轉角記在 c._courtMeet，
+    // 走過去／被推離後重找，以新障礙為中心逐段推進）。2026-12-27 壓測：
+    // 求偶的走近全靠這條 —— 長距離的直線幾乎一定被大樓切斷，不繞就頂牆走到逾時。
+    // 第二輪壓測：走到轉角 80 以內就立刻找下一個轉角（原本要等 90 幀，
+    // 會在轉角前罰站／來回晃 → APPROACH2 卡在幾百單位外到逾時）。
+    function courtWalkDetour(c, tx, ty) {
+      if (!c || c.state === 'ATTACK') return;
+      if (courtSpotOk(tx, ty) && !duelWalkSegmentBlocked(c.pos.x, c.pos.y, tx, ty)) {
+        c._courtMeet = null;
+        courtWalk(c, tx, ty);
+        return;
+      }
+      c._courtTick = (c._courtTick || 0) + 1;
+      const meetNear = c._courtMeet &&
+        Math.hypot(c.pos.x - c._courtMeet.x, c.pos.y - c._courtMeet.y) < 80;
+      const meetBad = c._courtMeet &&
+        duelWalkSegmentBlocked(c.pos.x, c.pos.y, c._courtMeet.x, c._courtMeet.y);
+      if (!c._courtMeet || meetBad || meetNear || (c._courtTick % 90) === 0) {
+        c._courtMeet = courtMeetWayXY(c.pos.x, c.pos.y, tx, ty);
+      }
+      if (c._courtMeet) courtWalk(c, c._courtMeet.x, c._courtMeet.y);
+      else courtWalk(c, tx, ty);   // 沒轉角可繞 → 直走（靠逾時收尾）
+    }
+
+    // 開打前把一隻清成「可出戰」狀態（清掉水池／路徑欄位、狀態設成待命）
+    function courtPrepFight(c) {
+      if (!c || c.state === 'ATTACK') return;
+      if (c.emotionName) c.stopEmotion();
+      c.poolMode = null;
+      c.poolDecided = false;
+      c.poolSinkInPlace = false;
+      c.bathSlot = null;
+      c.walkStallFor = null;
+      c.walkStallFrames = 0;
+      c.walkTarget = null;
+      c.walkQueue = [];
+      c.manualTurning = false;
+      c.state = 'WAITING';
+      c.speed = 0;
+      c.isMoving = false;
+      c.isTurning = false;
+      if (c.waitTimer < 120) c.waitTimer = 120;
+    }
+
+    // 讓 c 進入「開心」；不行就先把狀態清成待命、下一幀重試（攻擊收招中不插手）
+    function courtTryHappy(c) {
+      if (!c || c.emotionName === 'HAPPY') return;
+      if (c.state === 'ATTACK') return;
+      if (!c.startEmotion('HAPPY')) courtPrepFight(c);
+    }
+
+    // 解除一隻的求偶鎖定，還原成一般族群成員（不動 pos —— 生物不瞬移）
+    function courtRelease(c) {
+      if (!c) return;
+      c.courtshipGroup = null;
+      c.inColonyDuel = false;
+      c.stealAnchor = false;
+      c._courtMeet = null;      // 繞路轉角點一併清掉
+      c._courtTick = 0;
+      if (c.emotionName) c.stopEmotion();
+      c.walkTarget = null;
+      c.walkQueue = [];
+      c.manualTurning = false;
+      if (c !== creature) {
+        c.colonyActTimer = int(random(300, 900));
+        c.currentModeName = '族群：自由漫遊';
+      }
+    }
+
+    // 這一組的三隻都還在族群裡嗎
+    function courtGroupAlive(G) {
+      return !!(G && G.m1 && G.m2 && G.f &&
+        colony.indexOf(G.m1) >= 0 && colony.indexOf(G.m2) >= 0 && colony.indexOf(G.f) >= 0);
+    }
+
+    // 求偶互鬥判勝負：一半機率（與生存戰同做法）；輸家立刻開始走開
+    function courtshipFightResult(F) {
+      if (!F || F._courtDone) return;
+      F._courtDone = true;
+      const G = F.G;
+      releaseDuelParticipants(F);
+      const aWins = random() < 0.5;
+      const winner = aWins ? F.a : F.b;
+      const loser = aWins ? F.b : F.a;
+      if (G) {
+        G.F = null;
+        G.winner = winner;
+        G.loser = loser;
+        // 2026-12-27 使用者需求①：打贏後先「分開一小步」（SPLIT），
+        // 分開完成才放輸家離場（G.leaving）＋讓贏家做慶祝動作。
+        G.leaving = null;
+        G.leaveT = 0;
+        G.leaveTarget = null;
+        G.phase = 'SPLIT';
+        G.phaseT = 0;
+        G.sub = 0;
+        G.happyT = 0;
+      }
+    }
+
+    // 建不起互鬥時的退路：直接隨機判勝負，流程照走（2026-12-27 起也先分開一小步）
+    function courtDecideRandom(G) {
+      const aWins = random() < 0.5;
+      G.winner = aWins ? G.m1 : G.m2;
+      G.loser = aWins ? G.m2 : G.m1;
+      G.leaving = null;
+      G.leaveT = 0;
+      G.leaveTarget = null;
+      G.F = null;
+      G.phase = 'SPLIT';
+      G.phaseT = 0;
+      G.sub = 0;
+      G.happyT = 0;
+    }
+
+    // 兩隻走到雌性面前、一起開心完 → 開打
+    function courtBeginFight(G) {
+      courtPrepFight(G.m1);
+      courtPrepFight(G.m2);
+      const F = makeColonyFight(G.m1, G.m2, 'courtship', { courtship: true, group: G });
+      if (F) {
+        G.F = F;
+        G.phase = 'FIGHT';
+      } else {
+        courtDecideRandom(G);
+        return;
+      }
+      G.phaseT = 0;
+      G.sub = 0;
+    }
+
+    // 打輸的那隻：解鎖後朝遠處走開（走完回復一般漫遊；不定格、不離場）
+    function courtStepLoser(G) {
+      const L = G.leaving;
+      if (!L) return;
+      if (colony.indexOf(L) < 0) { L.courtshipGroup = null; G.leaving = null; return; }
+      G.leaveT++;
+      if (L.state === 'ATTACK') return;            // 還在收招：收完再走
+      if (!G.leaveTarget) {
+        if (L.emotionName) L.stopEmotion();
+        let best = null, bestD = -1;
+        for (let i = 0; i < 8; i++) {
+          const ang = i * (TWO_PI / 8) + 0.35;
+          const tx = L.pos.x + Math.cos(ang) * 700, ty = L.pos.y + Math.sin(ang) * 700;
+          if (!courtSpotOk(tx, ty)) continue;
+          if (duelWalkSegmentBlocked(L.pos.x, L.pos.y, tx, ty)) continue;
+          const dw = G.winner ? Math.hypot(tx - G.winner.pos.x, ty - G.winner.pos.y) : 700;
+          const df = Math.hypot(tx - G.f.pos.x, ty - G.f.pos.y);
+          const score = Math.min(dw, df);
+          if (score > bestD) { bestD = score; best = { x: tx, y: ty }; }
+        }
+        if (!best) { courtRelease(L); G.leaving = null; return; }
+        G.leaveTarget = best;
+        L.state = 'CRAWLING';
+        L.speed = 0;
+        L.isMoving = true;
+        L.isTurning = false;
+        L.moveCurrentFrame = 0;
+        L.moveTotalFrames = 900;
+        L.walkQueue = [];
+        L.walkTarget = { x: best.x, y: best.y };
+        L.currentModeName = '族群：打輸離開 💔';
+        return;
+      }
+      const d = Math.hypot(L.pos.x - G.leaveTarget.x, L.pos.y - G.leaveTarget.y);
+      if (d > COURT_ARRIVE_DIST && L.walkTarget && G.leaveT < COURT_APPROACH_TIMEOUT) {
+        L.currentModeName = '族群：打輸離開 💔';   // 走路由 updateColony 的一般迴圈推進
+        return;
+      }
+      courtRelease(L);
+      G.leaving = null;
+    }
+
+    // 該組收工：三隻（含還沒走完的輸家）全部解鎖、從清單移除
+    function courtFinishGroup(G) {
+      if (!G || G.done) return;
+      G.done = true;
+      if (G.F) { releaseDuelParticipants(G.F); G.F = null; }
+      G.leaving = null;
+      for (const c of [G.m1, G.m2, G.f]) courtRelease(c);
+      if (courtship) {
+        const i = courtship.groups.indexOf(G);
+        if (i >= 0) courtship.groups.splice(i, 1);
+      }
+    }
+
+    // 整輪作廢（族群被清空／超時）：全部解鎖、按鈕復原
+    function abortCourtship() {
+      if (!courtship) return;
+      const gs = courtship.groups.slice();
+      courtship = null;
+      for (const G of gs) {
+        if (!G) continue;
+        G.done = true;
+        if (G.F) { releaseDuelParticipants(G.F); G.F = null; }
+        G.leaving = null;
+        for (const c of [G.m1, G.m2, G.f]) courtRelease(c);
+      }
+      updateCourtshipButton();
+    }
+
+    // 一輪求偶的啟用（獨立按鈕；與「生存」分支互不相干）
+    function startCourtshipMode() {
+      window._courtWhy = '';                     // 啟動失敗原因（ASCII，供壓測診斷）
+      if (courtship) return;                       // 進行中不重複啟動
+      if (survival) { window._courtWhy = 'survival'; flashCourtshipBtn('競爭模式：生存進行中'); return; }
+      if (!colonyEnabled || !colony.length) {
+        window._courtWhy = 'nocolony';
+        flashCourtshipBtn('競爭模式：先開啟族群系統');
+        return;
+      }
+      if (colonyFight) endColonyFight();           // 收掉進行中的一般互鬥
+
+      // 選人：排除主角、非族群、互鬥中、求偶中、生存戰輸家／定格、爬牆滑翔、攻擊中、水池流程中
+      const males = [], females = [];
+      for (const c of colony) {
+        if (c === creature || !c.isColony) continue;
+        if (c.inColonyDuel || c.courtshipGroup) continue;
+        if (c.survivalDefeated || c.state === 'SURVIVAL_FROZEN') continue;
+        if (c.state === 'ATTACK') continue;
+        if (c.climbPitch !== 0 || c.pos.z > 5 || c.isGliding || c.climbApproachPending) continue;
+        if (c.poolMode || c.poolDecided) continue;
+        if (c.colonyGender === 'female' && c.colonyCarryBaby) continue;   // 帶子的雌性不參加
+        const st = c.state;
+        if (st !== 'CRAWLING' && st !== 'WAITING' && st !== 'ALIGNING_TURN') continue;
+        if (c.colonyGender === 'female') females.push(c); else males.push(c);
+      }
+      if (males.length < 2 || !females.length) {
+        // 診斷：雌性都被誰排除了（壓測用 ASCII）
+        let tf = 0, bf = 0, pf = 0, sf = 0, cf = 0, of = 0;
+        for (const c of colony) {
+          if (c === creature || !c.isColony || c.colonyGender !== 'female') continue;
+          tf++;
+          if (c.survivalDefeated || c.state === 'SURVIVAL_FROZEN') { of++; continue; }
+          if (c.inColonyDuel || c.courtshipGroup) { cf++; continue; }
+          if (c.colonyCarryBaby) { bf++; continue; }
+          if (c.poolMode || c.poolDecided) { pf++; continue; }
+          const st2 = c.state;
+          if (st2 !== 'CRAWLING' && st2 !== 'WAITING' && st2 !== 'ALIGNING_TURN') { sf++; continue; }
+        }
+        window._courtWhy = 'sex' + males.length + '/' + females.length +
+          ' f=' + tf + ' baby=' + bf + ' pool=' + pf + ' st=' + sf +
+          ' duel=' + cf + ' surv=' + of;
+        flashCourtshipBtn('競爭模式：雄性或雌性不足');
+        return;
+      }
+
+      // 組數預算：隨機抽出 30~50% 的雄性（偶數、多的不參加）→ 組數 min(k/2, 可用雌性數)。
+      // 2026-12-27 壓測修正：原本「隨機切池 → 雌性配池內最近兩隻」會配出跨半張地圖的組
+      //（實測最遠 27209 單位）—— 地圖有一半被 5 棟 8000 寬的巨樓佔據，長距離直線幾乎
+      // 一定被切斷、繞巨樓要走幾千單位 → 走到逾時 → 打架打在天邊 → TAIL_HOLD 沒疊到尾巴。
+      // 改成：預算（幾組）照樣隨機，「誰參加」改挑離得最近、且直線走得到的緊密三元組。
+      let k = int(males.length * random(COURT_MALE_RATIO_LO, COURT_MALE_RATIO_HI) + 0.5);
+      if (k < 2) k = Math.min(2, males.length);
+      k -= k % 2;
+      const pairs = Math.min(k / 2, females.length);
+      if (pairs < 1) {
+        window._courtWhy = 'pairs0 k=' + k + ' m=' + males.length + ' f=' + females.length;
+        flashCourtshipBtn('競爭模式：雄性或雌性不足');
+        return;
+      }
+      const mAvail = males.slice();   // 候選（已洗牌，順序隨機）
+      const fAvail = females.slice(); // 候選（已洗牌，順序隨機）
+      const triples = [];
+      let minAnyScore = Infinity;     // 全程最近一組的距離（診斷用）
+      // 挑組三段式（2026-12-27 壓測：第 8 輪「一組都挑不出來」→ 開不了局）：
+      //   ① 兩隻直線都通且 ≤9000 → ② 距離 ≤9000 但直線不通（改由 courtWalkDetour 繞）
+      //   → ③ 連②都沒有（全體都超距）才取最近一組硬配（有距離感知逾時＋單組安全網兜底，
+      //      總比整輪開不了局好）。
+      for (let gi = 0; gi < pairs; gi++) {
+        let bestClear = null, bestAny = null;
+        let bestClearScore = Infinity, bestAnyScore = Infinity;
+        for (let fi = 0; fi < fAvail.length; fi++) {
+          const f = fAvail[fi];
+          let i1 = -1, d1 = Infinity, i2 = -1, d2 = Infinity;
+          for (let j = 0; j < mAvail.length; j++) {
+            const d = Math.hypot(mAvail[j].pos.x - f.pos.x, mAvail[j].pos.y - f.pos.y);
+            if (d < d1) { d2 = d1; i2 = i1; d1 = d; i1 = j; }
+            else if (d < d2) { d2 = d; i2 = j; }
+          }
+          if (i1 < 0 || i2 < 0) continue;
+          const score = Math.max(d1, d2);
+          if (score < bestAnyScore) { bestAnyScore = score; bestAny = { f: f, i1: i1, i2: i2 }; }
+          if (score > COURT_PAIR_MAX) continue;          // 超距：只留作③的最後手段
+          if (bestClearScore <= score) continue;
+          if (duelWalkSegmentBlocked(mAvail[i1].pos.x, mAvail[i1].pos.y, f.pos.x, f.pos.y)) continue;
+          if (duelWalkSegmentBlocked(mAvail[i2].pos.x, mAvail[i2].pos.y, f.pos.x, f.pos.y)) continue;
+          bestClearScore = score;
+          bestClear = { f: f, i1: i1, i2: i2 };
+        }
+        if (bestAnyScore < minAnyScore) minAnyScore = bestAnyScore;
+        let pick = bestClear;
+        if (!pick && bestAny && bestAnyScore <= COURT_PAIR_MAX) pick = bestAny;   // ②直線不通也配
+        if (!pick) {
+          if (triples.length || !bestAny) break;         // 已有組 → 超距不硬配；沒人可配
+          pick = bestAny;                                // ③一組都沒有 → 最近的一組硬配
+          triples.push({ f: pick.f, m1: mAvail[pick.i1], m2: mAvail[pick.i2] });
+          break;
+        }
+        triples.push({ f: pick.f, m1: mAvail[pick.i1], m2: mAvail[pick.i2] });
+        fAvail.splice(fAvail.indexOf(pick.f), 1);
+        if (pick.i2 < pick.i1) { const t = pick.i1; pick.i1 = pick.i2; pick.i2 = t; }
+        mAvail.splice(pick.i1, 1);            // 先刪小的，大的索引才不會位移
+        mAvail.splice(pick.i2 - 1, 1);
+      }
+      if (!triples.length) {
+        window._courtWhy = 'notriple m=' + males.length + ' f=' + females.length +
+          ' pairs=' + pairs + ' minD=' + (minAnyScore === Infinity ? -1 : Math.round(minAnyScore));
+        flashCourtshipBtn('競爭模式：雄性或雌性不足');
+        return;
+      }
+
+      const groups = [];
+      for (const t of triples) {
+        const G = {
+          m1: t.m1, m2: t.m2, f: t.f,
+          phase: 'APPROACH_F', sub: 0, phaseT: 0, totalT: 0,
+          greetT: 0, happyT: 0, frontAng: 0,
+          aFLimit: COURT_APPROACH_TIMEOUT, ap2Limit: COURT_APPROACH_TIMEOUT,
+          F: null, winner: null, loser: null,
+          leaving: null, leaveT: 0, leaveTarget: null,
+          done: false
+        };
+        courtPickFront(G);
+        // 逼近逾時依「起始距離 / 保守步速」放大：地圖很大，固定 1500 幀走不完遠路
+        const sA = courtSpot(G.f, G.frontAng + COURT_GREET_ANGLE);
+        const sB = courtSpot(G.f, G.frontAng - COURT_GREET_ANGLE);
+        const far0 = Math.max(
+          Math.hypot(G.m1.pos.x - sA.x, G.m1.pos.y - sA.y),
+          Math.hypot(G.m2.pos.x - sB.x, G.m2.pos.y - sB.y));
+        G.aFLimit = COURT_APPROACH_TIMEOUT + Math.ceil(far0 / COURT_WALK_RATE);
+        G.m1.courtshipGroup = G;
+        G.m2.courtshipGroup = G;
+        G.f.courtshipGroup = G;
+        if (G.f.emotionName) G.f.stopEmotion();
+        if (G.m1.emotionName) G.m1.stopEmotion();
+        if (G.m2.emotionName) G.m2.stopEmotion();
+        groups.push(G);
+      }
+      courtship = { groups: groups, t: 0 };
+      updateCourtshipButton();
+    }
+
+    // 單組狀態機：APPROACH_F → GREET → FIGHT → SPLIT → CELEBRATE → TAIL_TURN
+    //             → TAIL_HOLD → SEPARATE（→ DONE 由 courtFinishGroup 收掉）
+    // 2026-12-27 使用者需求：① 打贏先分開一小步（SPLIT）才放輸家離場／贏家慶祝；
+    //   ② 開心做完「直接」轉背對疊尾 —— 距離不夠時的走近併入 TAIL_TURN 開頭
+    //     （走的，不是罰站等待）；APPROACH2 只留給「轉身／ HOLD 中被推離」的重試路徑。
+    function stepCourtshipGroup(G) {
+      if (!G || G.done) return;
+      courtStepLoser(G);                       // 打輸的那隻先處理離場（與主流程平行）
+      if (!courtGroupAlive(G)) { courtFinishGroup(G); return; }
+
+      /* ---- ① 兩隻雄性同時走到雌性面前 ---- */
+      if (G.phase === 'APPROACH_F') {
+        courtIdle(G.f);
+        G.phaseT++;
+        if ((G.phaseT % 60) === 0 && !courtFrontReachable(G)) courtPickFront(G);
+        const s1 = courtSpot(G.f, G.frontAng + COURT_GREET_ANGLE);
+        const s2 = courtSpot(G.f, G.frontAng - COURT_GREET_ANGLE);
+        const d1 = Math.hypot(G.m1.pos.x - s1.x, G.m1.pos.y - s1.y);
+        const d2 = Math.hypot(G.m2.pos.x - s2.x, G.m2.pos.y - s2.y);
+        if (d1 > COURT_ARRIVE_DIST) courtWalkDetour(G.m1, s1.x, s1.y); else courtIdle(G.m1);
+        if (d2 > COURT_ARRIVE_DIST) courtWalkDetour(G.m2, s2.x, s2.y); else courtIdle(G.m2);
+        if ((d1 <= COURT_ARRIVE_DIST && d2 <= COURT_ARRIVE_DIST) ||
+            G.phaseT > (G.aFLimit || COURT_APPROACH_TIMEOUT)) {
+          // 2026-12-27 壓測修正：限時到點卻還有雄性走不到（長距離繞路常要 2 倍時間）
+          // → 清掉他的轉角點、再給一輪完整限時才放棄。不然會「在天邊開打」→
+          // 打不動 → 贏家離雌性幾千單位 → 回程走不到 → 尾疊失敗。
+          if (G.phaseT > (G.aFLimit || COURT_APPROACH_TIMEOUT) && !G.afRetry &&
+              (d1 > COURT_ARRIVE_DIST || d2 > COURT_ARRIVE_DIST)) {
+            G.afRetry = true;
+            G.phaseT = 0;
+            if (d1 > COURT_ARRIVE_DIST) { G.m1._courtMeet = null; G.m1._courtTick = 0; }
+            if (d2 > COURT_ARRIVE_DIST) { G.m2._courtMeet = null; G.m2._courtTick = 0; }
+            return;
+          }
+          if (G.m1.emotionName) G.m1.stopEmotion();
+          if (G.m2.emotionName) G.m2.stopEmotion();
+          G.phase = 'GREET'; G.phaseT = 0; G.sub = 0; G.greetT = 0;
+        }
+        return;
+      }
+
+      /* ---- ② 面向雌性 → 兩隻同時對她做開心動作 ---- */
+      if (G.phase === 'GREET') {
+        courtIdle(G.f);
+        G.phaseT++;
+        if (!G.sub) {
+          const ok1 = courtFace(G.m1, G.f.pos.x, G.f.pos.y);
+          const ok2 = courtFace(G.m2, G.f.pos.x, G.f.pos.y);
+          if ((ok1 && ok2) || G.phaseT > COURT_APPROACH_TIMEOUT) {
+            G.sub = 1; G.greetT = 0; G.phaseT = 0;
+          }
+          return;
+        }
+        courtTryHappy(G.m1);
+        courtTryHappy(G.m2);
+        if (G.m1.emotionName === 'HAPPY' && G.m2.emotionName === 'HAPPY') G.greetT++;
+        else G.greetT = 0;
+        if (G.greetT >= COURT_GREET_LEN || G.phaseT > COURT_APPROACH_TIMEOUT) {
+          courtBeginFight(G);
+        }
+        return;
+      }
+
+      /* ---- ③ 兩隻面對面互相威脅 → 互攻（複用共用打鬥流程）---- */
+      if (G.phase === 'FIGHT') {
+        courtIdle(G.f);   // 觀戰的雌性全程站著看（不然停頓倒數到點會被漫遊叫走）
+        if (!G.F) { courtDecideRandom(G); return; }
+        const F = G.F;
+        if (colony.indexOf(F.a) < 0 || colony.indexOf(F.b) < 0) {
+          releaseDuelParticipants(F);
+          courtDecideRandom(G);
+          return;
+        }
+        F.totalT++;
+        if (F.totalT > FIGHT_TOTAL_TIMEOUT) { courtshipFightResult(F); return; }
+        stepDuelCombat(F, null);
+        G.phaseT = 0;
+        return;
+      }
+
+      /* ---- ④ 打贏後兩隻先分開一小步（2026-12-27 使用者需求①）----
+         勝負已分：兩隻沿連線各退 COURT_SPLIT_STEP（走的、不瞬移、被擋會換角度）；
+         分開完成才「放輸家離場（G.leaving → courtStepLoser）＋讓贏家去做慶祝動作」。 */
+      if (G.phase === 'SPLIT') {
+        const w = G.winner, l = G.loser;
+        courtIdle(G.f);   // 觀戰的雌性站著看
+        G.phaseT++;
+        if (!G.sub) {
+          const sdx = w.pos.x - l.pos.x, sdy = w.pos.y - l.pos.y;
+          const sdd = Math.hypot(sdx, sdy) || 1;
+          G.splitW = courtAwaySpot(w.pos.x, w.pos.y, sdx / sdd, sdy / sdd, COURT_SPLIT_STEP);
+          G.splitL = courtAwaySpot(l.pos.x, l.pos.y, -sdx / sdd, -sdy / sdd, COURT_SPLIT_STEP);
+          G.sub = 1;
+        }
+        const dw = Math.hypot(w.pos.x - G.splitW.x, w.pos.y - G.splitW.y);
+        const dl = Math.hypot(l.pos.x - G.splitL.x, l.pos.y - G.splitL.y);
+        if (dw > COURT_ARRIVE_DIST) courtWalkDetour(w, G.splitW.x, G.splitW.y); else courtIdle(w);
+        if (dl > COURT_ARRIVE_DIST) courtWalkDetour(l, G.splitL.x, G.splitL.y); else courtIdle(l);
+        if ((dw <= COURT_ARRIVE_DIST && dl <= COURT_ARRIVE_DIST) ||
+            G.phaseT > COURT_SPLIT_TIMEOUT) {
+          // 分開完成 → 輸家開始離場、贏家轉向雌性（CELEBRATE sub0）
+          G.leaving = l;
+          G.leaveT = 0;
+          G.leaveTarget = null;
+          G.phase = 'CELEBRATE'; G.phaseT = 0; G.sub = 0; G.happyT = 0;
+        }
+        return;
+      }
+
+      /* ---- ⑤ 打贏的與觀戰的雌性「轉向面對彼此」→ 雙方同時開心（2026-12-27 需求②）---- */
+      if (G.phase === 'CELEBRATE') {
+        const w = G.winner, f = G.f;
+        if (!w || !f || colony.indexOf(w) < 0 || colony.indexOf(f) < 0) {
+          courtFinishGroup(G); return;
+        }
+        G.phaseT++;
+        if (!G.sub) {
+          // 2026-12-27 使用者需求②：贏家與雌性「轉向面對彼此」——兩邊都轉好才進開心
+          const okw = courtFace(w, f.pos.x, f.pos.y);
+          const okf = courtFace(f, w.pos.x, w.pos.y);
+          if ((okw && okf) || G.phaseT > COURT_APPROACH_TIMEOUT) {
+            G.sub = 1; G.happyT = 0; G.phaseT = 0;
+          }
+          return;
+        }
+        courtTryHappy(w);
+        courtTryHappy(f);
+        if (w.emotionName === 'HAPPY' && f.emotionName === 'HAPPY') G.happyT++;
+        else G.happyT = 0;
+        if (G.happyT >= COURT_HAPPY_LEN || G.phaseT > COURT_APPROACH_TIMEOUT) {
+          if (w.emotionName) w.stopEmotion();
+          if (f.emotionName) f.stopEmotion();
+          // 2026-12-27 使用者需求②：開心做完「直接」轉背對疊尾 —— 不再經過
+          // 獨立的 APPROACH2 罰站等待段；走近的逾時上限仍依「當下距離 / 保守步速」
+          // 算好（打架可能在離雌性很遠的地方收尾），夠不夠近由 TAIL_TURN 開頭自己走近。
+          G.ap2Limit = COURT_APPROACH_TIMEOUT +
+            Math.ceil(Math.hypot(w.pos.x - f.pos.x, w.pos.y - f.pos.y) / COURT_WALK_RATE);
+          G.phase = 'TAIL_TURN'; G.phaseT = 0; G.sub = 0;
+        }
+        return;
+      }
+
+      /* ---- ⑥ 只剩「轉身／ HOLD 中被推離」的重試路徑才回到這段重新走近 ---- */
+      if (G.phase === 'APPROACH2') {
+        const w = G.winner, f = G.f;
+        if (!w || !f || colony.indexOf(w) < 0 || colony.indexOf(f) < 0) {
+          courtFinishGroup(G); return;
+        }
+        G.phaseT++;
+        const dx = f.pos.x - w.pos.x, dy = f.pos.y - w.pos.y;
+        const dd = Math.hypot(dx, dy) || 1;
+        const ux = dx / dd, uy = dy / dd;
+        if (dd > COURT_PAIR_DIST) {
+          const twx = f.pos.x - ux * COURT_PAIR_DIST, twy = f.pos.y - uy * COURT_PAIR_DIST;
+          const tfx = w.pos.x + ux * COURT_PAIR_DIST, tfy = w.pos.y + uy * COURT_PAIR_DIST;
+          // 直線走得到就直走、被大樓擋就繞轉角（courtWalkDetour 內建，每 90 幀重找）
+          courtWalkDetour(w, twx, twy);
+          // 2026-12-27 壓測修正：同 TAIL_TURN —— 雌性直線通才一起走，被擋原地等，
+          // 避免兩邊各繞各的方向、對走距離凍結到逾時。
+          if (courtSpotOk(tfx, tfy) && !duelWalkSegmentBlocked(f.pos.x, f.pos.y, tfx, tfy)) {
+            courtWalk(f, tfx, tfy);
+          } else {
+            courtIdle(f);
+          }
+        } else {
+          courtIdle(w); courtIdle(f);
+        }
+        if (dd <= COURT_PAIR_DIST || G.phaseT > (G.ap2Limit || COURT_APPROACH_TIMEOUT * 3)) {
+          if (w.emotionName) w.stopEmotion();
+          if (f.emotionName) f.stopEmotion();
+          G.phase = 'TAIL_TURN'; G.phaseT = 0; G.sub = 0;
+        }
+        return;
+      }
+
+      /* ---- ⑦ 不夠近先朝對方走近（2026-12-27 需求②：走的，不是罰站等待）→
+              夠近後各自轉 180 度背對對方：尾巴都朝中間、疊在一起 ---- */
+      if (G.phase === 'TAIL_TURN') {
+        const w = G.winner, f = G.f;
+        if (!w || !f || colony.indexOf(w) < 0 || colony.indexOf(f) < 0) {
+          courtFinishGroup(G); return;
+        }
+        G.phaseT++;
+        const ddT = Math.hypot(w.pos.x - f.pos.x, w.pos.y - f.pos.y);
+        if (ddT > COURT_PAIR_DIST + 40) {
+          // 開心完直接進這裡；打架漂離雌性、距離還不夠 → 朝對方走近（courtWalkDetour
+          // 繞路、每 90 幀重找），走近了才轉身。sub=0 表示「還在走近」。
+          G.sub = 0;
+          const uxT = (f.pos.x - w.pos.x) / ddT, uyT = (f.pos.y - w.pos.y) / ddT;
+          courtWalkDetour(w, f.pos.x - uxT * COURT_PAIR_DIST, f.pos.y - uyT * COURT_PAIR_DIST);
+          // 2026-12-27 壓測修正：雌性只在「到目標的直線通」時一起走，被大樓擋就原地等。
+          // 兩邊同時繞路會各繞各的方向（壓測實測一南一北）、對走距離凍結到逾時
+          // → 贏家走不回來、尾疊失敗。單邊走（贏家繞、雌性當定點）才收得攏。
+          const ftX = w.pos.x + uxT * COURT_PAIR_DIST, ftY = w.pos.y + uyT * COURT_PAIR_DIST;
+          if (courtSpotOk(ftX, ftY) && !duelWalkSegmentBlocked(f.pos.x, f.pos.y, ftX, ftY)) {
+            courtWalk(f, ftX, ftY);
+          } else {
+            courtIdle(f);
+          }
+          if (G.phaseT > (G.ap2Limit || COURT_APPROACH_TIMEOUT * 3)) {
+            // 走不近（被地形擋死）→ 退回 APPROACH2 續走（重試有上限，之後照常 HOLD）
+            if ((G.tailTry || 0) < COURT_TAIL_RETRY_MAX) {
+              G.tailTry = (G.tailTry || 0) + 1;
+              G.phase = 'APPROACH2'; G.phaseT = 0; G.sub = 0;
+            } else {
+              G.phase = 'TAIL_HOLD'; G.phaseT = 0;
+            }
+          }
+          return;
+        }
+        if (!G.sub) { G.sub = 1; G.phaseT = 0; }   // 夠近：開始轉身（轉身計時歸零）
+        const awayW = Math.atan2(w.pos.y - f.pos.y, w.pos.x - f.pos.x);   // 贏家背對雌性
+        const awayF = Math.atan2(f.pos.y - w.pos.y, f.pos.x - w.pos.x);   // 雌性背對贏家
+        const ok1 = courtFace(w, w.pos.x + Math.cos(awayW), w.pos.y + Math.sin(awayW));
+        const ok2 = courtFace(f, f.pos.x + Math.cos(awayF), f.pos.y + Math.sin(awayF));
+        // 2026-12-27 壓測修正：轉身期間站著不動，路過的族人會把其中一隻一直推著走
+        //（行走的人只避開不可動生物）→ 背對距離從 156 拉到 200+ → 整段 TAIL_HOLD
+        // 都沒疊到尾巴。改成「轉好面向且距離夠近」才進 HOLD；被推離就退回 APPROACH2
+        // 重新走近再轉（重試有上限，避免和推人者無限來回）。
+        const closeOK = ddT <= COURT_PAIR_DIST + 40;
+        if ((ok1 && ok2 && closeOK) || G.phaseT > COURT_APPROACH_TIMEOUT) {
+          if (closeOK || (G.tailTry || 0) >= COURT_TAIL_RETRY_MAX) {
+            G.phase = 'TAIL_HOLD'; G.phaseT = 0;
+          } else {
+            G.tailTry = (G.tailTry || 0) + 1;
+            G.phase = 'APPROACH2'; G.phaseT = 0; G.sub = 0;
+          }
+        }
+        return;
+      }
+
+      /* ---- ⑧ 尾巴疊在一起停一段時間 ---- */
+      if (G.phase === 'TAIL_HOLD') {
+        courtIdle(G.winner);
+        courtIdle(G.f);
+        G.phaseT++;
+        // HOLD 中又被推離（> COURT_PAIR_DIST+40）→ 重新走近再疊（同樣有重試上限）
+        if ((G.tailTry || 0) < COURT_TAIL_RETRY_MAX && G.winner && G.f &&
+            Math.hypot(G.winner.pos.x - G.f.pos.x, G.winner.pos.y - G.f.pos.y) >
+              COURT_PAIR_DIST + 40) {
+          G.tailTry = (G.tailTry || 0) + 1;
+          G.phase = 'APPROACH2'; G.phaseT = 0; G.sub = 0;
+          return;
+        }
+        if (G.phaseT > COURT_TAIL_HOLD) {
+          G.phase = 'SEPARATE'; G.phaseT = 0; G.sub = 0;
+        }
+        return;
+      }
+
+      /* ---- ⑨ 分開 → 該組結束 ---- */
+      if (G.phase === 'SEPARATE') {
+        const w = G.winner, f = G.f;
+        if (!w || !f) { courtFinishGroup(G); return; }
+        if (!G.sub) {
+          G.sub = 1;
+          const dx = w.pos.x - f.pos.x, dy = w.pos.y - f.pos.y;
+          const dd = Math.hypot(dx, dy) || 1;
+          const ux = dx / dd, uy = dy / dd;
+          G.sepW = courtAwaySpot(w.pos.x, w.pos.y, ux, uy, 420);
+          G.sepF = courtAwaySpot(f.pos.x, f.pos.y, -ux, -uy, 420);
+        }
+        G.phaseT++;
+        const dw = Math.hypot(w.pos.x - G.sepW.x, w.pos.y - G.sepW.y);
+        const df = Math.hypot(f.pos.x - G.sepF.x, f.pos.y - G.sepF.y);
+        if (dw > COURT_ARRIVE_DIST) courtWalk(w, G.sepW.x, G.sepW.y); else courtIdle(w);
+        if (df > COURT_ARRIVE_DIST) courtWalk(f, G.sepF.x, G.sepF.y); else courtIdle(f);
+        if ((dw <= COURT_ARRIVE_DIST && df <= COURT_ARRIVE_DIST) ||
+            G.phaseT > COURT_APPROACH_TIMEOUT) {
+          courtFinishGroup(G);
+        }
+        return;
+      }
+
+      courtFinishGroup(G);   // 未知階段（防禦）→ 直接收工
+    }
+
+    // 每幀推進整輪求偶
+    function updateCourtship() {
+      if (!courtship) return;
+      if (!colonyEnabled || !colony.length) { abortCourtship(); return; }
+      courtship.t++;
+      if (courtship.t > COURT_ROUND_TIMEOUT) { abortCourtship(); return; }
+      for (let i = courtship.groups.length - 1; i >= 0; i--) {
+        const G = courtship.groups[i];
+        if (!G || G.done) { courtship.groups.splice(i, 1); continue; }
+        G.totalT++;
+        if (G.totalT > COURT_GROUP_TIMEOUT) { courtFinishGroup(G); continue; }
+        stepCourtshipGroup(G);
+      }
+      if (courtship && !courtship.groups.length) {
+        courtship = null;                       // 一輪跑完：回到一般族群行為
+        updateCourtshipButton();
+      }
+    }
+
     function updateColony() {
       updateColonyFight();   // 打鬥排程與流程（含主角參與的互鬥）先推進
+      if (survival) updateSurvival();   // 競爭模式（生存）序列推進
+      if (courtship) updateCourtship(); // 競爭模式（求偶）序列推進（與生存完全分開）
       if (!colonyEnabled || !colony.length) return;
 
       // 每隻各自排程下一輪行動，然後跑原本的漫遊 update(true)
       for (let i = 0; i < colony.length; i++) {
         const c = colony[i];
+        // 2026-12-27 求偶參與者（兩隻雄性＋觀戰的雌性＋打輸離場中的那隻）：
+        // 不排行動、不擲水池骰子，走路／轉身／開心全部由 updateCourtship 調度
+        if (courtship && c.courtshipGroup) {
+          c.update(true);
+          continue;
+        }
         if (inThisDuel(c)) {
           // 互鬥中：不排新行動、也不讓「情緒倒數到點」把對峙收掉（由打鬥流程管理）
+          c.update(true);
+          continue;
+        }
+        // 2026-12-24 競爭模式：參賽者場邊待命（不排行動、不漫遊），由 updateSurvival 調度；
+        // 打輸定格者由 update() 的 SURVIVAL_FROZEN 分支處理。
+        if (survival && c.survivalNew) {
+          if (c.state !== 'SURVIVAL_FROZEN' && c.state !== 'ATTACK') {
+            if (c.state !== 'WAITING') {
+              c.state = 'WAITING';
+              c.speed = 0;
+              c.isMoving = false;
+              c.isTurning = false;
+              c.walkTarget = null;
+              c.walkQueue = [];
+            }
+            if (c.waitTimer < 90) c.waitTimer = 90;   // 停頓不讓到點，避免觸發漫遊
+          }
           c.update(true);
           continue;
         }
